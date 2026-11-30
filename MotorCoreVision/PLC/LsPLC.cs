@@ -116,6 +116,12 @@ namespace FAVIS
         protected override bool InternalStart()
         {
             _stopRequested = false;   //2026-11-30 추가
+            //2026-11-30 추가: PLC 포트가 응답하지 않으면 LS 드라이버 Connect를 부르지 않는다 (시작 시 약 20초 대기 방지)
+            if (!IsPortReachable(_configuration.IpAddress, _configuration.Port))
+            {
+                return false;
+            }
+
             lock (_communicationSync)
             {
                 bool connected = _client.Connect(
@@ -166,6 +172,15 @@ namespace FAVIS
             }
 
             _reconnectWatch.Restart();
+
+            //2026-11-30 추가: 먼저 일반 TCP로 PLC 포트가 응답하는지 1초 안에 확인한다.
+            //  응답이 없으면 LS 드라이버 Connect(응답 없는 PLC에 약 20초 걸림)를 아예 부르지 않는다.
+            //  LS 드라이버는 COM 개체라 다른 스레드에서 불러도 실제로는 화면(UI) 스레드에서 실행될 수 있어,
+            //  잠금을 피해도 재연결 시도마다 화면이 멈출 수 있었다.
+            if (!IsPortReachable(configuration.IpAddress, configuration.Port))
+            {
+                return;
+            }
 
             //2026-11-30 변경: 재연결을 통신 잠금 밖에서 새 소켓으로 시도한다.
             //  원래는 잠금을 잡은 채 기존 소켓을 Disconnect/Connect 했다. PLC가 응답이 없으면 Connect가 약 20초 걸리고,
@@ -528,6 +543,35 @@ namespace FAVIS
             if (wasConnected)
             {
                 ConnectionChanged?.Invoke(false, $"PLC 통신 실패({source}) -> 연결 끊김. {ReconnectIntervalMs}ms마다 재연결합니다.");
+            }
+        }
+
+        //2026-11-30 추가: PLC 포트 응답 확인 (일반 TCP 연결을 짧게 열었다 닫는다)
+        private const int PortProbeTimeoutMs = 1000;
+
+        private static bool IsPortReachable(string ipAddress, int port)
+        {
+            if (string.IsNullOrWhiteSpace(ipAddress) || port <= 0)
+            {
+                return false;
+            }
+
+            try
+            {
+                using (var probe = new System.Net.Sockets.TcpClient())
+                {
+                    System.Threading.Tasks.Task connectTask = probe.ConnectAsync(ipAddress, port);
+                    if (!connectTask.Wait(PortProbeTimeoutMs))
+                    {
+                        return false;
+                    }
+
+                    return probe.Connected;
+                }
+            }
+            catch
+            {
+                return false;
             }
         }
 
