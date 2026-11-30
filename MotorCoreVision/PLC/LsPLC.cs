@@ -10,7 +10,19 @@ namespace FAVIS
     public sealed class LsPLC : PlcController, ITickable
     {
         private readonly object _communicationSync = new object();
-        private readonly XGCommSocket _client = new XGCommSocket();
+        //2026-11-30 변경: readonly 제거 - 재연결은 새 소켓으로 잠금 밖에서 연결한 뒤 성공하면 바꿔 끼운다
+        //  (_client는 항상 _communicationSync 잠금 안에서만 읽고 쓴다)
+        private XGCommSocket _client = new XGCommSocket();
+        private volatile bool _stopRequested;   //2026-11-30 추가: 종료 중 재연결 결과를 버리기 위함
+
+        //2026-11-23 추가: 통신 실패 후 자동 재연결 간격 (원래는 재연결 없음)
+        private const int ReconnectIntervalMs = 2000;
+        private readonly System.Diagnostics.Stopwatch _reconnectWatch = new System.Diagnostics.Stopwatch();
+
+        /// <summary>
+        /// 연결 상태가 바뀔 때 호출된다(true=연결, false=끊김). TickThread 또는 호출한 스레드에서 발생한다.
+        /// </summary>
+        public event Action<bool, string> ConnectionChanged; //2026-11-23 추가: 끊김/재연결 로그용 이벤트
 
         public override bool PlcAlive => GetBit(InputWord, _configuration.PlcAliveBit);
         public override bool Reset => GetBit(InputWord, _configuration.PlcResetBit);
@@ -103,6 +115,7 @@ namespace FAVIS
 
         protected override bool InternalStart()
         {
+            _stopRequested = false;   //2026-11-30 추가
             lock (_communicationSync)
             {
                 bool connected = _client.Connect(
@@ -114,21 +127,116 @@ namespace FAVIS
 
         protected override void InternalStop()
         {
+            _stopRequested = true;   //2026-11-30 추가
             lock (_communicationSync)
             {
                 _client.Disconnect();
             }
         }
 
+        //2026-11-23 변경: 끊긴 상태면 Scan/Alive 대신 재연결 시도 (원래: Scan(); TogglePcAlive(); 만 실행)
         public void Tick()
         {
+            if (!Connected)
+            {
+                TryReconnect();
+                return;
+            }
+
             Scan();
             TogglePcAlive();
+        }
+
+        //2026-11-23 추가: 자동 재연결 (끊긴 뒤 Alive가 영구히 멈추던 문제 수정)
+        /// <summary>
+        /// 통신이 한 번 실패하면 끊김으로 처리되고 원래는 다시 연결하지 않았다.
+        /// 끊긴 동안 ReconnectIntervalMs마다 다시 연결하고, 연결되면 현재 출력 비트를 다시 써서 복구한다.
+        /// </summary>
+        private void TryReconnect()
+        {
+            PlcConfig configuration = _configuration;
+            if (configuration == null)
+            {
+                return;
+            }
+
+            if (_reconnectWatch.IsRunning && _reconnectWatch.ElapsedMilliseconds < ReconnectIntervalMs)
+            {
+                return;
+            }
+
+            _reconnectWatch.Restart();
+
+            //2026-11-30 변경: 재연결을 통신 잠금 밖에서 새 소켓으로 시도한다.
+            //  원래는 잠금을 잡은 채 기존 소켓을 Disconnect/Connect 했다. PLC가 응답이 없으면 Connect가 약 20초 걸리고,
+            //  그동안 화면(UI 스레드)의 PLC 쓰기(AUTO/STOP/결과 전송)가 잠금을 기다리느라 화면 전체가 멈췄다.
+            //  이제 연결 시도 중에는 잠금을 잡지 않고, 연결에 성공했을 때만 잠깐 잠금을 잡아 소켓을 바꿔 끼운다.
+            var candidate = new XGCommSocket();
+            bool connected;
+            try
+            {
+                connected = candidate.Connect(
+                    configuration.IpAddress,
+                    configuration.Port) == (uint)XGCOMM_FUNC_RESULT.RT_XGCOMM_SUCCESS;
+            }
+            catch
+            {
+                connected = false;
+            }
+
+            if (!connected || _stopRequested)
+            {
+                try
+                {
+                    candidate.Disconnect();
+                }
+                catch
+                {
+                    // 연결되지 않은 소켓이면 무시한다.
+                }
+
+                return;
+            }
+
+            XGCommSocket previous;
+            lock (_communicationSync)
+            {
+                previous = _client;
+                _client = candidate;
+            }
+
+            try
+            {
+                previous.Disconnect();
+            }
+            catch
+            {
+                // 이미 끊긴 소켓이면 무시한다.
+            }
+
+            lock (_sync)
+            {
+                _connected = true;
+                _pcAlive = true;
+            }
+
+            _reconnectWatch.Reset();
+            ConnectionChanged?.Invoke(true, $"PLC 재연결 성공 ({configuration.IpAddress}:{configuration.Port})");
+
+            // 끊기기 전의 Ready/Busy/OK/NG/Complete 상태를 다시 내보낸다.
+            WriteOutputWord();
+            Scan();
         }
 
         public override bool WriteWord(string address, int value)
         {
             if (!TryParseAddress(address, out char deviceType, out long offset))
+            {
+                return false;
+            }
+
+            //2026-11-30 추가: 끊긴 동안에는 드라이버에 쓰지 않는다 (LS 드라이버는 끊긴 상태에서 쓰기 한 번에 약 20초 걸림 → 화면 멈춤)
+            if (!Connected)
             {
                 return false;
             }
@@ -191,6 +299,19 @@ namespace FAVIS
                         (complete ? 1 << _configuration.PcCompleteBit : 0);
             if (!TryParseAddress(configuration.PcAddress, out char deviceType, out long offset))
             {
+                return;
+            }
+
+            //2026-11-30 추가: 끊긴 동안에는 드라이버에 쓰지 않고 값만 보관한다.
+            //  (LS 드라이버는 끊긴 상태에서 쓰기 한 번에 약 20초 걸려 AUTO/STOP/결과 전송 때 화면이 멈췄음)
+            //  재연결에 성공하면 TryReconnect가 WriteOutputWord()로 현재 비트를 다시 쓴다.
+            if (!Connected)
+            {
+                lock (_sync)
+                {
+                    OutputWord = value;
+                }
+
                 return;
             }
 
@@ -390,12 +511,23 @@ namespace FAVIS
             }
         }
 
-        private void SetDisconnected()
+        //2026-11-23 변경: 끊길 때 입력값(트리거) 초기화, 재연결 타이머 시작, 끊김 이벤트 발생 추가
+        private void SetDisconnected([System.Runtime.CompilerServices.CallerMemberName] string source = null)
         {
+            bool wasConnected;
             lock (_sync)
             {
+                wasConnected = _connected;
                 _connected = false;
                 _pcAlive = false;
+                // 끊기기 직전의 트리거/리셋 값이 남아 있으면 끊긴 동안 트리거로 오인할 수 있어 지운다.
+                InputWord = 0;
+            }
+
+            _reconnectWatch.Restart();
+            if (wasConnected)
+            {
+                ConnectionChanged?.Invoke(false, $"PLC 통신 실패({source}) -> 연결 끊김. {ReconnectIntervalMs}ms마다 재연결합니다.");
             }
         }
 

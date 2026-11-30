@@ -19,6 +19,7 @@ using OpenCvSharp;
 using OpenCvSharp.Extensions;
 using Bitmap = System.Drawing.Bitmap;
 using Forms = System.Windows.Forms;
+using InspectSurface = InternalSurfaceInspect.Client.InspectSurface;   //2026-11-28 추가: 내경 검사 상면/하면
 
 namespace FAVIS
 {
@@ -66,6 +67,8 @@ namespace FAVIS
         private InspectionManager _inspectionManager;
         private string _currentImageFolder;
         private bool _isInspectionRunning;
+        private bool _isSurfaceSequence;   //2026-11-24 추가: 선택한 시퀀스가 표면 검사(SIDE)인지
+        private bool _isInternalSequence;  //2026-11-28 추가: 선택한 시퀀스가 내경 검사(InternalSurfaceInspect)인지 (_isSurfaceSequence 도 true)
         private bool _isUpdatingProcessSelection;
         private bool _isClosing;
         private int _waitCursorDepth;
@@ -85,13 +88,22 @@ namespace FAVIS
             }
 
             InitializeComponent();
+            //2026-11-28 삭제: 입력 영상 형식(BMP/PNG) 라디오 버튼 (입력 BMP, 결과 JPG 고정)
+            _isInitializingSurfaceFormat = true;   // 아래 상면/하면 라디오 초기화 중에는 변경 이벤트를 무시
+            //2026-11-28 추가: 내경 검사 상면/하면 현재 값 표시
+            InternalSurfaceDefaultRadio.IsChecked = InternalSurfaceInspectService.Surface == InspectSurface.Default;
+            InternalSurfaceTopRadio.IsChecked = InternalSurfaceInspectService.Surface == InspectSurface.Top;
+            InternalSurfaceBottomRadio.IsChecked = InternalSurfaceInspectService.Surface == InspectSurface.Bottom;
+            _isInitializingSurfaceFormat = false;
+            AutoIdleMinutesTextBox.Text = AutoIdleSetting.Minutes.ToString(CultureInfo.InvariantCulture);   //2026-11-28 추가
             RecordDisplay = new Cognex.VisionPro.CogRecordDisplay();
             RecordDisplayHost.Child = RecordDisplay;
             RecordDisplayHost.Loaded += (sender, args) => InitializeRecordDisplay();
             RecordDisplayHost.IsVisibleChanged += (sender, args) => InitializeRecordDisplay();
             if (App.IsDevelopmentMode &&
                 !App.IsDevelopmentComponentEnabled(DevelopmentMode.Cognex) &&
-                !App.IsDevelopmentComponentEnabled(DevelopmentMode.DeeDiim))
+                !App.IsDevelopmentComponentEnabled(DevelopmentMode.DeeDiim) &&
+                !App.IsDevelopmentComponentEnabled(DevelopmentMode.Surface))   //2026-11-24 추가: 표면 검사만 켜져 있어도 검사 가능
             {
                 InspectionButton.IsEnabled = false;
                 RunSelectedButton.IsEnabled = false;
@@ -155,6 +167,7 @@ namespace FAVIS
 
             if (sequence == null)
             {
+                ApplySurfaceLayout(false);
                 return;
             }
 
@@ -163,9 +176,17 @@ namespace FAVIS
             {
                 ProcessPathContext context = CreatePathContext(sequence);
                 resolver = new ProcessPathResolver(sequence.Path, context);
-                AddResolvedPaths(_maskPaths, resolver[ProcessPathGroup.Mask]);
-                AddResolvedPaths(_globalPaths, resolver[ProcessPathGroup.Global]);
-                AddResolvedPaths(_localPaths, resolver[ProcessPathGroup.Local]);
+
+                //2026-11-24 변경: SIDE(표면 검사)는 JSON 목록을 보여주지 않고 사용 안내를 보여준다
+                bool isSurface = IsSurfaceResolver(resolver);
+                //2026-11-28 추가: 내경 PC(#65B)면 내경 검사
+                ApplySurfaceLayout(isSurface, isSurface && InternalSurfaceInspectService.IsInternalSequenceName(sequence.Name));
+                if (!isSurface)
+                {
+                    AddResolvedPaths(_maskPaths, resolver[ProcessPathGroup.Mask]);
+                    AddResolvedPaths(_globalPaths, resolver[ProcessPathGroup.Global]);
+                    AddResolvedPaths(_localPaths, resolver[ProcessPathGroup.Local]);
+                }
             }
             catch (Exception ex)
             {
@@ -189,6 +210,233 @@ namespace FAVIS
                     ShowMessage(
                         "시퀀스 검사기를 준비하지 못했습니다.\n" + ex.Message,
                         MessageBoxImage.Error);
+                }
+            }
+        }
+
+        //2026-11-24 추가: VisionPro(vpp)가 아닌 시퀀스(SIDE)는 Surface가 켜져 있으면 표면 검사로 판정한다
+        private static bool IsSurfaceResolver(ProcessPathResolver resolver)
+        {
+            return !resolver.IsVisionPro &&
+                App.IsDevelopmentComponentEnabled(DevelopmentMode.Surface);
+        }
+
+        //2026-11-24 추가: SIDE 선택 시 Mask/Global/Local 대신 안내 패널, 시뮬레이션은 RG2+IN2 쌍 모드로 자동 전환
+        //2026-11-28 변경: 내경 검사(isInternal)도 같은 패널을 쓰고 문구·짝 영상(REF/RGN)·설정 프로그램만 바꾼다
+        private void ApplySurfaceLayout(bool isSurface, bool isInternal = false)
+        {
+            bool changed = _isSurfaceSequence != isSurface || _isInternalSequence != isInternal;
+            _isSurfaceSequence = isSurface;
+            _isInternalSequence = isInternal;
+
+            Visibility processVisibility = isSurface ? Visibility.Collapsed : Visibility.Visible;
+            MaskPanel.Visibility = processVisibility;
+            GlobalPanel.Visibility = processVisibility;
+            LocalPanel.Visibility = processVisibility;
+            SurfaceInfoPanel.Visibility = isSurface ? Visibility.Visible : Visibility.Collapsed;
+            InternalSurfacePanel.Visibility = isInternal ? Visibility.Visible : Visibility.Collapsed;
+            if (isInternal)
+            {
+                SurfaceTitleText.Text = "내경 검사 (InternalSurfaceInspect)";
+                SurfaceIntroText.Text = "내경은 내경 검사 프로그램으로 판정합니다 (REF 밝기 + RGN 깊이). Mask/Global/Local(JSON)은 사용하지 않습니다.";
+                SurfaceHelpText.Text =
+                    "• 촬영: [촬영] → [검사]\n" +
+                    "• 저장 이미지 한 장: [이미지 불러오기] → REF 또는 RGN 파일 하나 선택 → 짝 파일을 찾아 바로 검사\n" +
+                    "• 여러 장: 아래 [목록 불러오기] → 폴더 선택 → 목록에서 고르거나 [처음부터 연속 검사]";
+                SurfaceNamingText.Text =
+                    "밝기 영상 이름에는 _REF, 깊이 영상 이름에는 _RGN이 들어 있어야 합니다. REF가 여러 장이면 번호가 가장 작은 것을 씁니다.\n" +
+                    "(예: 1_REF.bmp + 9_RGN.png, input_REF.bmp + input_RGN.bmp)";
+                SurfaceSettingsButton.Content = "내경 검사 설정 열기";
+                SurfaceSettingsHelpText.Text =
+                    "들뜸·가니쉬 ROI와 감도는 내경 검사 프로그램 화면에서 합니다. 그 창을 닫으면 설정(ini)이 바뀐 경우 검사 서버를 다시 시작해 새 설정을 적용합니다.";
+                SurfaceWorkFolderText.Text =
+                    "마지막 검사 영상(input_REF / input_RGN)과 결과: " +
+                    Path.Combine(Path.GetDirectoryName(InternalSurfaceInspectService.ExePath) ?? string.Empty, "Work");
+            }
+            else
+            {
+                SurfaceTitleText.Text = "SIDE 표면 검사 (SurfaceInspect)";
+                SurfaceIntroText.Text = "SIDE는 외부 표면 검사 프로그램으로 판정합니다. Mask/Global/Local(JSON)은 사용하지 않습니다.";
+                SurfaceHelpText.Text =
+                    "• 촬영: [촬영] → [검사]\n" +
+                    "• 저장 이미지 한 장: [이미지 불러오기] → RG2 또는 IN2 파일 하나 선택 → 짝 파일을 찾아 바로 검사\n" +
+                    "• 여러 장: 아래 [목록 불러오기] → 폴더 선택 → 목록에서 고르거나 [처음부터 연속 검사]";
+                SurfaceNamingText.Text =
+                    "밝기 영상 이름에는 RG2, 깊이 영상 이름에는 IN2가 들어 있어야 합니다.\n" +
+                    "(예: 4_RG2.png + 4_IN2.png, intensity_RG2.png + depth_IN2.png)";
+                SurfaceSettingsButton.Content = "표면 검사 설정 열기";
+                SurfaceSettingsHelpText.Text =
+                    "감도·ROI·기준 모델 학습은 표면 검사 프로그램 화면에서 합니다. '설정 저장' 후 그 창을 닫으면 검사 서버를 다시 시작해 새 설정을 적용합니다.";
+                SurfaceWorkFolderText.Text =
+                    "마지막 검사 영상(intensity_RG2 / depth_IN2)과 결과: " +
+                    Path.Combine(Path.GetDirectoryName(SurfaceInspectService.ExePath) ?? string.Empty, "Work");
+            }
+
+            SimulationSurfacePairCheckBox.IsChecked = isSurface;
+            RunSelectedButton.ToolTip = isSurface
+                ? (isInternal ? "내경은 [전체검사]와 같이 내경 검사를 실행합니다." : "SIDE는 [전체검사]와 같이 표면 검사를 실행합니다.")
+                : null;
+
+            // 종류가 바뀌면 이전 목록(UV 이미지 / RG2 이미지)이 맞지 않으므로 비운다
+            if (changed && _simulationItems.Count > 0 && !_isSimulationRunning)
+            {
+                _simulationItems.Clear();
+                UpdateSimulationSummary();
+                AddLog("시퀀스 종류가 바뀌어 시뮬레이션 목록을 비웠습니다. 다시 불러오세요.");
+            }
+        }
+
+        //2026-11-28 변경: 입력 영상 형식(BMP/PNG) 선택은 없앰 (입력 BMP, 결과 JPG 고정). 상면/하면 라디오 초기화용 플래그만 남김
+        private bool _isInitializingSurfaceFormat;
+
+        //2026-11-28 추가: AUTO 대기 알림 시간(분) 저장
+        private void AutoIdleMinutesTextBox_KeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.Key == Key.Enter)
+            {
+                AutoIdleMinutesTextBox_Apply(sender, e);
+            }
+        }
+
+        private void AutoIdleMinutesTextBox_Apply(object sender, RoutedEventArgs e)
+        {
+            int minutes;
+            if (!int.TryParse(AutoIdleMinutesTextBox.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out minutes) ||
+                minutes < 0 || minutes > AutoIdleSetting.MaxMinutes)
+            {
+                AutoIdleMinutesTextBox.Text = AutoIdleSetting.Minutes.ToString(CultureInfo.InvariantCulture);
+                AddLog("AUTO 대기 알림 시간은 0~" + AutoIdleSetting.MaxMinutes + "분으로 입력하세요.");
+                return;
+            }
+
+            if (minutes == AutoIdleSetting.Minutes)
+            {
+                return;
+            }
+
+            AutoIdleSetting.Minutes = minutes;
+            AddLog(minutes == 0
+                ? "AUTO 대기 알림을 껐습니다."
+                : "AUTO 대기 알림 시간을 " + minutes + "분으로 바꿨습니다.");
+        }
+
+        //2026-11-28 추가: 내경 검사 상면/하면 선택 → 설정 파일(Config\internal_surface.txt)에 보관, 다음 검사부터 적용
+        private void InternalSurfaceRadio_Checked(object sender, RoutedEventArgs e)
+        {
+            if (_isInitializingSurfaceFormat)
+            {
+                return;
+            }
+
+            InspectSurface surface = ReferenceEquals(sender, InternalSurfaceTopRadio)
+                ? InspectSurface.Top
+                : ReferenceEquals(sender, InternalSurfaceBottomRadio) ? InspectSurface.Bottom : InspectSurface.Default;
+            if (InternalSurfaceInspectService.Surface == surface)
+            {
+                return;
+            }
+
+            InternalSurfaceInspectService.Surface = surface;
+            AddLog("내경 검사 면을 '" + InternalSurfaceInspectService.SurfaceName(surface) + "'(으)로 바꿨습니다. 다음 검사부터 적용됩니다.");
+        }
+
+        //2026-11-24 추가: 표면 검사 설정 화면 열기 → 닫힐 때 설정이 바뀌었으면 검사 서버 재시작
+        //2026-11-28 변경: 내경 시퀀스면 내경 검사 프로그램의 설정 화면을 열고 내경 검사 서버를 재시작한다
+        private Process _surfaceEditorProcess;
+
+        private async void SurfaceSettingsButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (_surfaceEditorProcess != null && !_surfaceEditorProcess.HasExited)
+            {
+                ShowMessage("표면 검사 설정 창이 이미 열려 있습니다.", MessageBoxImage.Information);
+                return;
+            }
+
+            string stampBefore;   //2026-11-24 변경: 설정 내용으로 비교
+            bool editInternal = _isInternalSequence;
+            Func<string> getStamp = editInternal
+                ? (Func<string>)InternalSurfaceInspectService.GetSettingsStamp
+                : SurfaceInspectService.GetSettingsStamp;
+            Func<Task<bool>> restart = editInternal
+                ? (Func<Task<bool>>)InternalSurfaceInspectService.RestartAsync
+                : SurfaceInspectService.RestartAsync;
+            Func<string> lastError = () => editInternal ? InternalSurfaceInspectService.LastError : SurfaceInspectService.LastError;
+            string buttonText = editInternal ? "내경 검사 설정 열기" : "표면 검사 설정 열기";
+            try
+            {
+                stampBefore = getStamp();
+                _surfaceEditorProcess = editInternal
+                    ? InternalSurfaceInspectService.OpenSettingsEditor()
+                    : SurfaceInspectService.OpenSettingsEditor();
+            }
+            catch (Exception ex)
+            {
+                AddLog("표면 검사 설정 창을 열지 못했습니다: " + ex.Message);
+                ShowMessage("표면 검사 설정 창을 열지 못했습니다.\n" + ex.Message, MessageBoxImage.Error);
+                return;
+            }
+
+            if (_surfaceEditorProcess == null)
+            {
+                return;
+            }
+
+            SurfaceSettingsButton.IsEnabled = false;
+            SurfaceSettingsButton.Content = "설정 창 사용 중...";
+            AddLog("표면 검사 설정 창을 열었습니다. 설정 저장 후 창을 닫으면 새 설정을 적용합니다.");
+            try
+            {
+                Process editor = _surfaceEditorProcess;
+                await Task.Run(() => editor.WaitForExit());
+                if (_isClosing)
+                {
+                    return;
+                }
+
+                if (string.Equals(getStamp(), stampBefore, StringComparison.Ordinal))
+                {
+                    AddLog("표면 검사 설정 창을 닫았습니다 (바뀐 설정 없음).");
+                    return;
+                }
+
+                AddLog("표면 검사 설정이 바뀌어 검사 서버를 다시 시작합니다...");
+                SurfaceSettingsButton.Content = "서버 재시작 중...";
+                BeginWaitCursor();
+                bool ready;
+                try
+                {
+                    ready = await restart();
+                }
+                finally
+                {
+                    EndWaitCursor();
+                }
+
+                if (_isClosing)
+                {
+                    return;
+                }
+
+                if (ready)
+                {
+                    AddLog("검사 서버를 다시 시작했습니다. 새 설정으로 검사합니다.");
+                }
+                else
+                {
+                    AddLog("검사 서버 재시작 실패: " + lastError());
+                    ShowMessage(
+                        "검사 서버를 다시 시작하지 못했습니다. 다음 검사 때 다시 시도합니다.\n" +
+                        lastError(),
+                        MessageBoxImage.Warning);
+                }
+            }
+            finally
+            {
+                _surfaceEditorProcess = null;
+                if (!_isClosing)
+                {
+                    SurfaceSettingsButton.IsEnabled = true;
+                    SurfaceSettingsButton.Content = buttonText;
                 }
             }
         }
@@ -272,6 +520,18 @@ namespace FAVIS
                     sourceDirectory,
                     StringComparison.OrdinalIgnoreCase))
                 .ToList();
+            var targetSequenceByDirectory = new Dictionary<string, SequenceConfig>(
+                StringComparer.OrdinalIgnoreCase);
+            foreach (SequenceConfig targetSequence in targetSequences)
+            {
+                string targetPath = Path.GetFullPath(
+                    Path.Combine(modelDirectory, targetSequence.Name));
+                if (!string.Equals(targetPath, sourceDirectory, StringComparison.OrdinalIgnoreCase))
+                {
+                    targetSequenceByDirectory[targetPath] = targetSequence;
+                }
+            }
+
             string confirmation = "다음 대상 폴더에 파일을 복사합니다.\n" +
                 "대상에 같은 이름의 파일이 있으면 덮어씁니다.\n\n" +
                 string.Join("\n", targetDirectories) +
@@ -291,6 +551,7 @@ namespace FAVIS
             try
             {
                 int succeededCount = 0;
+                var reloadFailedNames = new List<string>();
                 foreach (string targetDirectory in targetDirectories)
                 {
                     try
@@ -298,6 +559,21 @@ namespace FAVIS
                         int copiedFileCount = CopyDirectoryFiles(sourceDirectory, targetDirectory);
                         succeededCount++;
                         AddLog($"전체 적용 완료 ({copiedFileCount}개 파일): {sourceDirectory} -> {targetDirectory}");
+
+                        SequenceConfig copiedSequence;
+                        if (targetSequenceByDirectory.TryGetValue(targetDirectory, out copiedSequence))
+                        {
+                            try
+                            {
+                                ReloadSequenceAfterApply(copiedSequence);
+                                AddLog("전체 적용 후 다시 로드했습니다: " + copiedSequence.Name);
+                            }
+                            catch (Exception reloadException)
+                            {
+                                reloadFailedNames.Add(copiedSequence.Name);
+                                AddLog($"전체 적용 후 다시 로드 실패 ({copiedSequence.Name}): {reloadException.Message}");
+                            }
+                        }
                     }
                     catch (Exception ex)
                     {
@@ -306,7 +582,15 @@ namespace FAVIS
                 }
 
                 int failedCount = targetDirectories.Count - succeededCount;
-                if (failedCount == 0)
+                if (reloadFailedNames.Count > 0)
+                {
+                    ShowMessage(
+                        "파일은 복사했지만 다음 시퀀스를 다시 로드하지 못했습니다. " +
+                        "프로그램을 재시작하면 반영됩니다.\n" +
+                        string.Join("\n", reloadFailedNames),
+                        MessageBoxImage.Warning);
+                }
+                else if (failedCount == 0)
                 {
                     ShowMessage(
                         $"전체 적용이 완료되었습니다. 대상 폴더 {succeededCount}개에 복사했습니다.",
@@ -323,6 +607,28 @@ namespace FAVIS
             {
                 EndWaitCursor();
             }
+        }
+
+        /// <summary>
+        /// 전체 적용으로 파일이 덮어써진 시퀀스의 ToolBlock/Process를 즉시 다시 로드한다.
+        /// </summary>
+        private void ReloadSequenceAfterApply(SequenceConfig sequence)
+        {
+            var resolver = new ProcessPathResolver(
+                sequence.Path,
+                CreatePathContext(sequence));
+            if (resolver.IsVisionPro
+                ? !App.IsDevelopmentComponentEnabled(DevelopmentMode.Cognex)
+                : !App.IsDevelopmentComponentEnabled(DevelopmentMode.DeeDiim))
+            {
+                return;
+            }
+
+            InspectionManager manager =
+                App.GetInspectionManager(_configuration.Sequences, sequence);
+            App.ReloadToolBlock(sequence, resolver);
+            App.ReloadProcesses(sequence, resolver);
+            manager.Configure(resolver, sequence.Name, true);
         }
 
         private static int CopyDirectoryFiles(string sourceDirectory, string targetDirectory)
@@ -353,7 +659,8 @@ namespace FAVIS
         {
             if (pathResolver.IsVisionPro
                 ? !App.IsDevelopmentComponentEnabled(DevelopmentMode.Cognex)
-                : !App.IsDevelopmentComponentEnabled(DevelopmentMode.DeeDiim))
+                : !(App.IsDevelopmentComponentEnabled(DevelopmentMode.DeeDiim) ||
+                    App.IsDevelopmentComponentEnabled(DevelopmentMode.Surface)))   //2026-11-24 변경: SIDE는 표면 검사로도 가능
             {
                 return;
             }
@@ -543,7 +850,16 @@ namespace FAVIS
                 ".vpp",
                 StringComparison.OrdinalIgnoreCase))
             {
-                ShowToolblockEdit(processPath.Path);
+                //2026-11-23 변경: 더블클릭 = UV 세팅 창, Shift + 더블클릭 = 기존 VPP 편집 창 (원래: 항상 VPP 편집 창)
+                if ((Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift)
+                {
+                    ShowToolblockEdit(processPath.Path);
+                }
+                else
+                {
+                    ShowUvSetting();
+                }
+
                 return;
             }
 
@@ -610,6 +926,44 @@ namespace FAVIS
             {
                 AddLog(errorMessage);
                 ShowMessage(errorMessage, MessageBoxImage.Error);
+            }
+        }
+
+        //2026-11-23 추가: UV 세팅 창 열기
+        private void ShowUvSetting()
+        {
+            var sequence = SequenceListBox.SelectedItem as SequenceConfig;
+            if (sequence == null)
+            {
+                return;
+            }
+
+            if (UvVisionHeader.FindDisplay(sequence.Name) < 0)
+            {
+                string message = "UV 툴이 등록되지 않은 시퀀스입니다. Cognex 사용 모드로 실행했는지 확인하세요: " + sequence.Name;
+                AddLog(message);
+                ShowMessage(message, MessageBoxImage.Warning);
+                return;
+            }
+
+            try
+            {
+                Cognex.VisionPro.ICogImage image =
+                    _inspectionInputImages != null && _inspectionInputImages.Count > 0
+                        ? _inspectionInputImages.ToCognexImage()
+                        : null;
+                var window = new UvSettingWindow(image, sequence.Name) { Owner = this };
+                window.ShowDialog();
+                if (window.IsSaved)
+                {
+                    AddLog("UV 설정을 저장했습니다. 이후 검사는 저장한 설정으로 진행합니다.");
+                }
+            }
+            catch (Exception ex)
+            {
+                string message = "UV 세팅 창을 열지 못했습니다.\n" + ex.Message;
+                AddLog(message);
+                ShowMessage(message, MessageBoxImage.Error);
             }
         }
 
@@ -916,6 +1270,555 @@ namespace FAVIS
             }
         }
 
+        // ---------- 시뮬레이션: 이미지 목록을 불러와 하나씩 넘기며 검사 ----------
+
+        private sealed class SimulationImageItem : INotifyPropertyChanged
+        {
+            private string _result = "-";
+
+            public SimulationImageItem(string path, string displayName)
+            {
+                Path = path;
+                DisplayName = displayName;
+            }
+
+            public string Path { get; }
+            public string DisplayName { get; }
+
+            public string Result
+            {
+                get => _result;
+                set
+                {
+                    if (_result == value)
+                    {
+                        return;
+                    }
+
+                    _result = value;
+                    PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Result)));
+                }
+            }
+
+            public event PropertyChangedEventHandler PropertyChanged;
+        }
+
+        private readonly ObservableCollection<SimulationImageItem> _simulationItems =
+            new ObservableCollection<SimulationImageItem>();
+        private bool _isSimulationSelecting;
+        private bool _isSimulationRunning;
+        private bool _simulationStopRequested;
+
+        private void SimulationLoadListButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (_isSimulationRunning || _isInspectionRunning)
+            {
+                return;
+            }
+
+            string folder = SelectImageFolder("시뮬레이션 이미지가 있는 폴더를 선택하세요.");
+            if (string.IsNullOrEmpty(folder))
+            {
+                return;
+            }
+
+            string filter = string.IsNullOrWhiteSpace(SimulationFilterTextBox.Text)
+                ? "*"
+                : SimulationFilterTextBox.Text.Trim();
+            SearchOption option = SimulationIncludeSubfoldersCheckBox.IsChecked == true
+                ? SearchOption.AllDirectories
+                : SearchOption.TopDirectoryOnly;
+
+            BeginWaitCursor();
+            try
+            {
+                bool surfacePair = SimulationSurfacePairCheckBox.IsChecked == true;
+                List<string> files = Directory
+                    .EnumerateFiles(folder, filter, option)
+                    .Where(IsImageFile)
+                    //2026-11-24 추가: SIDE 표면 검사 모드는 IN2 짝이 있는 RG2 파일만 목록에 올린다
+                    .Where(path => !surfacePair || TryGetSurfaceDepthPath(path) != null)
+                    //2026-11-28 추가: 내경은 한 폴더에 REF가 여러 장(1_REF, 8_REF)이라 검사에 쓰는 REF(번호가 가장 작은 것)만 올린다
+                    .Where(path => !surfacePair || !_isInternalSequence || IsPreferredInternalRef(path))
+                    .OrderBy(path => path, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+
+                _simulationItems.Clear();
+                foreach (string file in files)
+                {
+                    string relative = file.Length > folder.Length
+                        ? file.Substring(folder.Length).TrimStart('\\', '/')
+                        : Path.GetFileName(file);
+                    _simulationItems.Add(new SimulationImageItem(file, relative));
+                }
+
+                if (SimulationListBox.ItemsSource == null)
+                {
+                    SimulationListBox.ItemsSource = _simulationItems;
+                }
+
+                _currentImageFolder = folder;
+                UpdateSimulationSummary();
+                AddLog($"시뮬레이션 이미지 {files.Count}개를 불러왔습니다: {folder} (필터 {filter})");
+                if (files.Count == 0)
+                {
+                    ShowMessage("조건에 맞는 이미지가 없습니다.", MessageBoxImage.Information);
+                }
+            }
+            catch (Exception ex)
+            {
+                AddLog("시뮬레이션 목록 불러오기 실패: " + ex.Message);
+                ShowMessage("이미지 목록을 불러오지 못했습니다.\n" + ex.Message, MessageBoxImage.Error);
+            }
+            finally
+            {
+                EndWaitCursor();
+            }
+
+            if (_simulationItems.Count > 0)
+            {
+                // 첫 이미지를 선택하면 SelectionChanged에서 불러오기(와 자동 검사)가 실행된다.
+                SimulationListBox.SelectedIndex = 0;
+            }
+        }
+
+        private async void SimulationListBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (_isSimulationSelecting || _isSimulationRunning)
+            {
+                return;
+            }
+
+            var item = SimulationListBox.SelectedItem as SimulationImageItem;
+            if (item == null)
+            {
+                return;
+            }
+
+            SimulationListBox.ScrollIntoView(item);
+            await LoadAndInspectSimulationItemAsync(item, SimulationAutoInspectCheckBox.IsChecked == true);
+        }
+
+        private void SimulationPrevButton_Click(object sender, RoutedEventArgs e)
+        {
+            MoveSimulationSelection(-1);
+        }
+
+        private void SimulationNextButton_Click(object sender, RoutedEventArgs e)
+        {
+            MoveSimulationSelection(1);
+        }
+
+        private void MoveSimulationSelection(int offset)
+        {
+            if (_isSimulationRunning || _isInspectionRunning || _simulationItems.Count == 0)
+            {
+                return;
+            }
+
+            int index = SimulationListBox.SelectedIndex < 0 ? 0 : SimulationListBox.SelectedIndex + offset;
+            if (index < 0 || index >= _simulationItems.Count)
+            {
+                return;
+            }
+
+            SimulationListBox.SelectedIndex = index;
+        }
+
+        private async void SimulationRunAllButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (_isSimulationRunning)
+            {
+                _simulationStopRequested = true;
+                SimulationRunAllButton.Content = "멈추는 중...";
+                return;
+            }
+
+            if (_isInspectionRunning || _simulationItems.Count == 0)
+            {
+                return;
+            }
+
+            if (!(SequenceListBox.SelectedItem is SequenceConfig))
+            {
+                ShowMessage("검사할 시퀀스를 선택하세요.", MessageBoxImage.Information);
+                return;
+            }
+
+            _isSimulationRunning = true;
+            _simulationStopRequested = false;
+            SimulationRunAllButton.Content = "연속 검사 중지";
+            SimulationPrevButton.IsEnabled = false;
+            SimulationNextButton.IsEnabled = false;
+            foreach (SimulationImageItem item in _simulationItems)
+            {
+                item.Result = "-";
+            }
+            UpdateSimulationSummary();
+            AddLog($"연속 검사 시작: {_simulationItems.Count}개");
+
+            try
+            {
+                for (int i = 0; i < _simulationItems.Count; i++)
+                {
+                    if (_simulationStopRequested || _isClosing)
+                    {
+                        AddLog("연속 검사를 중지했습니다.");
+                        break;
+                    }
+
+                    SimulationImageItem item = _simulationItems[i];
+                    _isSimulationSelecting = true;
+                    SimulationListBox.SelectedIndex = i;
+                    SimulationListBox.ScrollIntoView(item);
+                    _isSimulationSelecting = false;
+
+                    bool ok = await LoadAndInspectSimulationItemAsync(item, true);
+                    if (!ok)
+                    {
+                        // 이미지/검사기 오류는 결과 '오류'로 남기고 다음 이미지로 진행한다.
+                        continue;
+                    }
+
+                    // 화면이 갱신될 시간을 준다.
+                    await Task.Delay(50);
+                }
+            }
+            finally
+            {
+                _isSimulationSelecting = false;
+                _isSimulationRunning = false;
+                _simulationStopRequested = false;
+                if (!_isClosing)
+                {
+                    SimulationRunAllButton.Content = "처음부터 연속 검사";
+                    SimulationPrevButton.IsEnabled = true;
+                    SimulationNextButton.IsEnabled = true;
+                    UpdateSimulationSummary();
+                    AddLog("연속 검사 종료: " + SimulationSummaryText.Text);
+                }
+            }
+        }
+
+        private async Task<bool> LoadAndInspectSimulationItemAsync(SimulationImageItem item, bool inspect)
+        {
+            if (_isInspectionRunning)
+            {
+                return false;
+            }
+
+            try
+            {
+                //2026-11-24 변경: SIDE 표면 검사 모드는 RG2 + IN2 두 장을 함께 불러온다
+                string depthPath = SimulationSurfacePairCheckBox.IsChecked == true
+                    ? TryGetSurfaceDepthPath(item.Path)
+                    : null;
+                ImageCollection images = depthPath != null
+                    ? LoadSurfacePairImages(item.Path, depthPath, _isInternalSequence)
+                    : LoadSingleSimulationImage(item.Path);
+                SetInspectionInputImagesAndDisplay(images);
+                AddLog("이미지 불러옴: " + item.DisplayName);
+            }
+            catch (Exception ex)
+            {
+                item.Result = "오류";
+                UpdateSimulationSummary();
+                AddLog($"이미지 불러오기 실패: {item.DisplayName} - {ex.Message}");
+                return false;
+            }
+
+            if (!inspect)
+            {
+                return true;
+            }
+
+            // SetInspectionInputImagesAndDisplay가 예약한 RecordDisplay 초기화(Record = null)가
+            // 검사 결과를 표시한 뒤에 실행되면 오버레이 그래픽이 지워진다. 검사 전에 먼저 처리되게 한다.
+            await Dispatcher.InvokeAsync(
+                () => { },
+                System.Windows.Threading.DispatcherPriority.ContextIdle);
+
+            SimulationListBox.IsEnabled = false;
+            try
+            {
+                bool? passed = await RunInspectionAsync(false);
+                item.Result = passed.HasValue ? (passed.Value ? "OK" : "NG") : "오류";
+            }
+            finally
+            {
+                if (!_isClosing)
+                {
+                    SimulationListBox.IsEnabled = true;
+                    SimulationListBox.Focus();
+                }
+            }
+
+            UpdateSimulationSummary();
+            return item.Result != "오류";
+        }
+
+        private static ImageCollection LoadSingleSimulationImage(string file)
+        {
+            string fileName = Path.GetFileNameWithoutExtension(file);
+            Match match = IndexedImageNamePattern.Match(fileName);
+            int imageIndex = 1;
+            string imageName = fileName;
+            if (match.Success &&
+                int.TryParse(
+                    match.Groups["index"].Value,
+                    NumberStyles.None,
+                    CultureInfo.InvariantCulture,
+                    out int parsedIndex) &&
+                parsedIndex > 0)
+            {
+                imageIndex = parsedIndex;
+                imageName = match.Groups["name"].Value;
+            }
+
+            var images = new ImageCollection();
+            try
+            {
+                using (Mat image = new Mat(file, ImreadModes.Unchanged))
+                {
+                    if (image.Empty())
+                    {
+                        throw new InvalidDataException("이미지를 읽을 수 없습니다: " + file);
+                    }
+
+                    images.Add(imageIndex, image, imageName);
+                }
+
+                return images;
+            }
+            catch
+            {
+                images.Dispose();
+                throw;
+            }
+        }
+
+        //2026-11-24 추가: 4_RG2.png → 같은 폴더의 4_IN2.png (없으면 null)
+        //2026-11-28 변경: 내경은 1_REF.bmp → 같은 폴더의 *_RGN
+        private string TryGetSurfaceDepthPath(string intensityPath)
+        {
+            return _isInternalSequence
+                ? TryGetSurfacePartnerPath(intensityPath, "_REF", "_RGN")
+                : TryGetSurfacePartnerPath(intensityPath, "_RG2", "_IN2");
+        }
+
+        //2026-11-24 추가: 4_IN2.png → 같은 폴더의 4_RG2.png (없으면 null)
+        //2026-11-28 변경: 내경은 9_RGN.png → 같은 폴더의 *_REF (여러 장이면 번호가 가장 작은 것)
+        private string TryGetSurfaceIntensityPath(string depthPath)
+        {
+            return _isInternalSequence
+                ? TryGetSurfacePartnerPath(depthPath, "_RGN", "_REF")
+                : TryGetSurfacePartnerPath(depthPath, "_IN2", "_RG2");
+        }
+
+        //2026-11-28 추가: 이 REF가 폴더에서 검사에 쓰는 REF인지 (RGN 짝에서 거꾸로 찾은 REF와 같은지)
+        private bool IsPreferredInternalRef(string refPath)
+        {
+            string rgn = TryGetSurfaceDepthPath(refPath);
+            string preferred = rgn == null ? null : TryGetSurfaceIntensityPath(rgn);
+            return preferred != null &&
+                string.Equals(Path.GetFullPath(preferred), Path.GetFullPath(refPath), StringComparison.OrdinalIgnoreCase);
+        }
+
+        //2026-11-28 추가: 파일 이름 앞의 번호 (1_REF → 1). 번호가 없으면 int.MaxValue
+        private static int LeadingNumber(string path)
+        {
+            string name = Path.GetFileName(path);
+            int length = 0;
+            while (length < name.Length && char.IsDigit(name[length]))
+            {
+                length++;
+            }
+
+            int value;
+            return length > 0 && int.TryParse(name.Substring(0, length), out value) ? value : int.MaxValue;
+        }
+
+        private static string TryGetSurfacePartnerPath(string path, string fromToken, string toToken)
+        {
+            string fileName = Path.GetFileName(path);
+            int tokenIndex = fileName.IndexOf(fromToken, StringComparison.OrdinalIgnoreCase);
+            if (tokenIndex < 0)
+            {
+                return null;
+            }
+
+            string directory = Path.GetDirectoryName(path) ?? string.Empty;
+            string partnerName = fileName.Substring(0, tokenIndex) + toToken + fileName.Substring(tokenIndex + fromToken.Length);
+            string partnerPath = Path.Combine(directory, partnerName);
+            if (File.Exists(partnerPath))
+            {
+                return partnerPath;
+            }
+
+            //2026-11-24 추가: 표면 검사 Work 폴더 형식 (intensity_RG2.png ↔ depth_IN2.png)
+            //  같은 폴더에서 결과 파일(result_*)을 뺀 짝 토큰 파일이 하나뿐이면 그것을 짝으로 쓴다
+            List<string> candidates = Directory
+                .EnumerateFiles(directory)
+                .Where(IsImageFile)
+                .Where(candidate =>
+                {
+                    string name = Path.GetFileName(candidate);
+                    return name.IndexOf(toToken, StringComparison.OrdinalIgnoreCase) >= 0 &&
+                        !name.StartsWith("result", StringComparison.OrdinalIgnoreCase);
+                })
+                .ToList();
+            //2026-11-28 추가: 내경 REF처럼 여러 장이면(1_REF, 8_REF) 번호가 가장 작은 것
+            if (candidates.Count > 1 && string.Equals(toToken, "_REF", StringComparison.OrdinalIgnoreCase))
+            {
+                return candidates
+                    .OrderBy(LeadingNumber)
+                    .ThenBy(candidate => candidate, StringComparer.OrdinalIgnoreCase)
+                    .First();
+            }
+
+            return candidates.Count == 1 ? candidates[0] : null;
+        }
+
+        //2026-11-24 추가: SIDE 수동 검사 - 이미지 한 장을 고르면 RG2/IN2 짝을 찾아 불러오고 바로 검사
+        private async Task LoadSurfaceImageFileAndInspectAsync()
+        {
+            if (_isInspectionRunning || _isSimulationRunning)
+            {
+                return;
+            }
+
+            //2026-11-28 변경: 내경은 REF / RGN
+            bool isInternal = _isInternalSequence;
+            string primaryToken = isInternal ? "_REF" : "_RG2";
+            string partnerToken = isInternal ? "_RGN" : "_IN2";
+            string kindName = isInternal ? "내경 검사" : "표면 검사";
+            var dialog = new OpenFileDialog
+            {
+                Title = isInternal
+                    ? "내경 검사할 REF(밝기) 또는 RGN(깊이) 이미지를 하나 선택하세요. 짝 파일은 자동으로 찾습니다."
+                    : "표면 검사할 RG2(밝기) 또는 IN2(깊이) 이미지를 하나 선택하세요. 짝 파일은 자동으로 찾습니다.",
+                Filter = "이미지 파일 (*.png;*.bmp;*.jpg;*.jpeg;*.tif;*.tiff)|*.png;*.bmp;*.jpg;*.jpeg;*.tif;*.tiff|모든 파일 (*.*)|*.*",
+                CheckFileExists = true,
+                Multiselect = false,
+                InitialDirectory = Directory.Exists(_currentImageFolder) ? _currentImageFolder : _workDir
+            };
+
+            if (dialog.ShowDialog(this) != true)
+            {
+                return;
+            }
+
+            string selected = dialog.FileName;
+            string selectedName = Path.GetFileName(selected);
+            string intensityPath = null;
+            string depthPath = null;
+            if (selectedName.IndexOf(primaryToken, StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                intensityPath = selected;
+                depthPath = TryGetSurfaceDepthPath(selected);
+            }
+            else if (selectedName.IndexOf(partnerToken, StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                depthPath = selected;
+                intensityPath = TryGetSurfaceIntensityPath(selected);
+            }
+
+            if (intensityPath == null || depthPath == null)
+            {
+                string message =
+                    kindName + "에는 밝기(" + primaryToken.TrimStart('_') + ")와 깊이(" + partnerToken.TrimStart('_') + ") 영상이 둘 다 필요합니다.\n" +
+                    "선택한 파일: " + selectedName + "\n" +
+                    "같은 폴더에서 짝 파일을 찾지 못했습니다. 이름에 " + primaryToken + " / " + partnerToken + "가 들어 있는지 확인하세요.";
+                AddLog(kindName + " 이미지 짝 찾기 실패: " + selected);
+                ShowMessage(message, MessageBoxImage.Warning);
+                return;
+            }
+
+            BeginWaitCursor();
+            try
+            {
+                ImageCollection images = LoadSurfacePairImages(intensityPath, depthPath, isInternal);
+                SetInspectionInputImagesAndDisplay(images);
+                _currentImageFolder = Path.GetDirectoryName(intensityPath);
+                try
+                {
+                    SaveLastLoadedImageFolder(_currentImageFolder);
+                }
+                catch (Exception ex) when (
+                    ex is IOException ||
+                    ex is UnauthorizedAccessException ||
+                    ex is System.Security.SecurityException)
+                {
+                    AddLog("이미지 폴더 기본 위치를 저장하지 못했습니다: " + ex.Message);
+                }
+
+                AddLog($"{kindName} 이미지 불러옴: {Path.GetFileName(intensityPath)} + {Path.GetFileName(depthPath)}");
+            }
+            catch (Exception ex)
+            {
+                AddLog("이미지 불러오기 실패: " + ex.Message);
+                ShowMessage("이미지를 불러오지 못했습니다.\n" + ex.Message, MessageBoxImage.Error);
+                return;
+            }
+            finally
+            {
+                EndWaitCursor();
+            }
+
+            // RecordDisplay 초기화 예약이 검사 결과 표시 뒤에 실행되지 않도록 먼저 처리
+            await Dispatcher.InvokeAsync(
+                () => { },
+                System.Windows.Threading.DispatcherPriority.ContextIdle);
+            await RunInspectionAsync(false);
+        }
+
+        //2026-11-24 추가: 표면 검사용 영상 두 장을 이름 RG2 / IN2 로 담는다 (InspectionManager가 이름으로 찾음)
+        //2026-11-28 변경: 내경은 이름 REF / RGN 으로 담는다
+        private static ImageCollection LoadSurfacePairImages(string intensityPath, string depthPath, bool isInternal = false)
+        {
+            var images = new ImageCollection();
+            try
+            {
+                AddSimulationImage(images, 1, intensityPath, isInternal ? "REF" : "RG2");
+                AddSimulationImage(images, 2, depthPath, isInternal ? "RGN" : "IN2");
+                return images;
+            }
+            catch
+            {
+                images.Dispose();
+                throw;
+            }
+        }
+
+        private static void AddSimulationImage(ImageCollection images, int index, string file, string name)
+        {
+            using (Mat image = new Mat(file, ImreadModes.Unchanged))
+            {
+                if (image.Empty())
+                {
+                    throw new InvalidDataException("이미지를 읽을 수 없습니다: " + file);
+                }
+
+                images.Add(index, image, name);
+            }
+        }
+
+        private void UpdateSimulationSummary()
+        {
+            if (_simulationItems.Count == 0)
+            {
+                SimulationSummaryText.Text = "목록 없음";
+                return;
+            }
+
+            int ok = _simulationItems.Count(item => item.Result == "OK");
+            int ng = _simulationItems.Count(item => item.Result == "NG");
+            int error = _simulationItems.Count(item => item.Result == "오류");
+            int pending = _simulationItems.Count - ok - ng - error;
+            SimulationSummaryText.Text =
+                $"전체 {_simulationItems.Count}  |  OK {ok}  |  NG {ng}  |  오류 {error}  |  미검사 {pending}";
+        }
+
         private async void InspectionButton_Click(object sender, RoutedEventArgs e)
         {
             await RunInspectionAsync(false);
@@ -926,34 +1829,42 @@ namespace FAVIS
             await RunInspectionAsync(true);
         }
 
-        private async Task RunInspectionAsync(bool selectedOnly)
+        private async Task<bool?> RunInspectionAsync(bool selectedOnly)
         {
+            bool? passed = null;
             if (App.IsDevelopmentMode &&
                 !App.IsDevelopmentComponentEnabled(DevelopmentMode.Cognex) &&
-                !App.IsDevelopmentComponentEnabled(DevelopmentMode.DeeDiim))
+                !App.IsDevelopmentComponentEnabled(DevelopmentMode.DeeDiim) &&
+                !App.IsDevelopmentComponentEnabled(DevelopmentMode.Surface))   //2026-11-24 추가: 표면 검사만 켜져 있어도 검사 가능
             {
                 ShowMessage(
                     "개발 모드에서 Cognex와 DeeDiim이 모두 비활성화되어 검사를 실행할 수 없습니다.",
                     MessageBoxImage.Information);
-                return;
+                return null;
             }
 
             if (_isInspectionRunning)
             {
-                return;
+                return null;
             }
 
             var sequence = SequenceListBox.SelectedItem as SequenceConfig;
             if (sequence == null)
             {
                 ShowMessage("검사할 시퀀스를 선택하세요.", MessageBoxImage.Information);
-                return;
+                return null;
             }
 
             if (!CaptureButton.IsEnabled)
             {
                 ShowMessage("촬영이 끝난 후 검사를 실행하세요.", MessageBoxImage.Information);
-                return;
+                return null;
+            }
+
+            //2026-11-24 추가: SIDE는 Process 선택이 없으므로 [검사]도 전체 표면 검사로 실행
+            if (_isSurfaceSequence)
+            {
+                selectedOnly = false;
             }
 
             ProcessPathGroup selectedGroup = ProcessPathGroup.Mask;
@@ -967,14 +1878,14 @@ namespace FAVIS
                 if (multipleSelections || !hasSelectedProcess)
                 {
                     ShowMessage("검사할 Process 항목을 하나 선택하세요.", MessageBoxImage.Information);
-                    return;
+                    return null;
                 }
             }
 
             if (_inspectionInputImages == null || _inspectionInputImages.Count == 0)
             {
                 ShowMessage("검사할 이미지가 없습니다. 먼저 촬영하거나 이미지를 불러오세요.", MessageBoxImage.Information);
-                return;
+                return null;
             }
 
             InspectionManager manager = _inspectionManager;
@@ -983,7 +1894,7 @@ namespace FAVIS
                 const string message = "선택한 시퀀스의 검사기가 준비되지 않았습니다.";
                 AddLog(message);
                 ShowMessage(message, MessageBoxImage.Error);
-                return;
+                return null;
             }
 
             _isInspectionRunning = true;
@@ -1029,7 +1940,13 @@ namespace FAVIS
                 }
                 else
                 {
+                    manager.SurfaceSaveDirectory = null;   //2026-11-24 추가: 세팅 창 검사는 결과 이미지를 저장 폴더에 남기지 않음
                     InspectionRunResult result = await Task.Run(() => manager.Run());
+                    passed = result.IsPassed;
+                    if (!_isClosing)
+                    {
+                        AddLog($"판정: {(result.IsPassed ? "OK" : "NG")} ({sequence.Name})");
+                    }
                     if (result.Record != null)
                     {
                         RecordDisplay.Record = result.Record;
@@ -1038,16 +1955,26 @@ namespace FAVIS
                     else
                     {
                         RecordDisplay.Record = null;
-                        ImageCollection resultImages = result.FinalImages.Count > 0
-                        ? new ImageCollection(result.FinalImages)
+                        //2026-11-24 변경: 표면 검사는 FinalImages 없이 DisplayImages(결과 합성 이미지)만 돌려준다
+                        IReadOnlyList<ImageFormat> shownImages = (result.FinalImages?.Count ?? 0) > 0
+                            ? result.FinalImages
+                            : result.DisplayImages;
+                        ImageCollection resultImages = (shownImages?.Count ?? 0) > 0
+                        ? new ImageCollection(shownImages)
                         : null;
                         if (!_isClosing)
                         {
-                            ImageDisplay.Source = resultImages;
-                            AddLog(
-                                $"검사 완료: {sequence.Name}, Global/Local 쌍 " +
-                                $"{result.ProcessPairs.Count}개, 최종 이미지 " +
-                                $"{result.FinalImages.Count}개");
+                            if (resultImages != null)
+                            {
+                                ImageDisplay.Source = resultImages;
+                            }
+
+                            //2026-11-24 변경: SIDE(표면 검사)는 Global/Local이 없으므로 로그 문구를 구분
+                            AddLog(_isSurfaceSequence
+                                ? $"{(_isInternalSequence ? "내경 검사" : "표면 검사")} 완료: {sequence.Name}, 결과 이미지 {shownImages?.Count ?? 0}개"
+                                : $"검사 완료: {sequence.Name}, Global/Local 쌍 " +
+                                  $"{result.ProcessPairs?.Count ?? 0}개, 결과 이미지 " +
+                                  $"{shownImages?.Count ?? 0}개");
                         }
                         else
                         {
@@ -1072,7 +1999,7 @@ namespace FAVIS
                 {
                     InspectionButton.IsEnabled = true;
                     RunSelectedButton.IsEnabled = true;
-                    InspectionButton.Content = "전체검사";
+                    InspectionButton.Content = "검사";   //2026-11-24 변경: 버튼 하나로 합침
                     CaptureButton.IsEnabled = true;
                     SequenceListBox.IsEnabled = true;
                     MaskListBox.IsEnabled = true;
@@ -1080,6 +2007,8 @@ namespace FAVIS
                     LocalListBox.IsEnabled = true;
                 }
             }
+
+            return passed;
         }
 
         private bool TryGetSelectedProcess(
@@ -1135,8 +2064,15 @@ namespace FAVIS
             return processIndex >= 0;
         }
 
-        private void LoadImagesButton_Click(object sender, RoutedEventArgs e)
+        private async void LoadImagesButton_Click(object sender, RoutedEventArgs e)
         {
+            //2026-11-24 추가: SIDE는 이미지 한 장(RG2 또는 IN2)을 고르면 짝을 찾아 함께 불러오고 바로 검사
+            if (_isSurfaceSequence)
+            {
+                await LoadSurfaceImageFileAndInspectAsync();
+                return;
+            }
+
             string folder = SelectImageFolder("이미지가 저장된 폴더를 선택하세요.");
             if (string.IsNullOrEmpty(folder))
             {

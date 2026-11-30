@@ -27,7 +27,8 @@ namespace FAVIS
         Light = 4,
         PLC = 8,
         Camera = 16,
-        All = DeeDiim | Cognex | Light | PLC | Camera
+        Surface = 32,   //2026-11-24 추가: 외부 표면 검사 서버(SurfaceInspect)
+        All = DeeDiim | Cognex | Light | PLC | Camera | Surface   //2026-11-24 변경: Surface 추가
 
     }
 
@@ -36,6 +37,91 @@ namespace FAVIS
         public static bool IsDevelopmentMode;
         public static string RestartArguments { get; private set; } = string.Empty;
         public static DevelopmentMode CurrentDevelopmentMode = DevelopmentMode.None;
+
+        //2026-11-30 추가: 시뮬레이션 모드 (--simulate <이미지 폴더>)
+        //  PLC는 가상(TestPLC, Test 창에서 트리거), 카메라는 저장된 검사 이미지 폴더(FileGrabber), 조명은 없음.
+        //  검사(VisionPro/UV/SIDE/내경 서버)는 실제로 실행한다. 실제 PLC/카메라/조명에는 접속하지 않는다.
+        public static bool IsSimulation { get; private set; }
+        public static string SimulationImagePath { get; private set; }
+
+        //2026-11-30 추가: 프로그램 안(Test 창)에서 시뮬레이션/일반 모드로 바꿔 재시작
+        //  재시작은 현재 프로그램이 완전히 종료(검사 서버 정리 포함)된 뒤 OnExit 끝에서 새 프로그램을 띄운다.
+        private static string _pendingRestartArguments;   // null이면 재시작 안 함
+        private static string SimulationFolderFilePath =>
+            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Config", "simulation_folder.txt");
+        private static string SimulationReturnArgumentsFilePath =>
+            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Config", "simulation_return_args.txt");
+
+        /// <summary>지정한 실행 인수로 프로그램을 다시 시작한다 (현재 프로그램 종료 후 새로 실행).</summary>
+        public static void RestartWith(string arguments)
+        {
+            _pendingRestartArguments = arguments ?? string.Empty;
+            Current.Shutdown();
+        }
+
+        /// <summary>시뮬레이션 모드로 재시작. 돌아올 때 쓸 현재 실행 인수를 저장해 둔다.</summary>
+        public static void RestartInSimulation(string imageFolder)
+        {
+            string fullPath = Path.GetFullPath(imageFolder);
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(SimulationFolderFilePath));
+                File.WriteAllText(SimulationFolderFilePath, fullPath, Encoding.UTF8);
+                if (!IsSimulation)
+                {
+                    File.WriteAllText(SimulationReturnArgumentsFilePath, RestartArguments ?? string.Empty, Encoding.UTF8);
+                }
+            }
+            catch (Exception exception)
+            {
+                Debug.WriteLine("시뮬레이션 설정 저장 실패: " + exception.Message);
+            }
+
+            RestartWith("--simulate \"" + fullPath + "\"");
+        }
+
+        /// <summary>시뮬레이션 전에 쓰던 실행 인수(일반 모드)로 재시작.</summary>
+        public static void RestartInNormalMode()
+        {
+            string arguments = string.Empty;
+            try
+            {
+                if (File.Exists(SimulationReturnArgumentsFilePath))
+                {
+                    arguments = File.ReadAllText(SimulationReturnArgumentsFilePath, Encoding.UTF8).Trim();
+                }
+            }
+            catch (Exception exception)
+            {
+                Debug.WriteLine("일반 모드 실행 인수 읽기 실패: " + exception.Message);
+            }
+
+            if (arguments.IndexOf("--simulate", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                arguments = string.Empty;
+            }
+
+            RestartWith(arguments);
+        }
+
+        /// <summary>마지막으로 쓴 시뮬레이션 이미지 폴더 (없으면 null)</summary>
+        public static string LoadLastSimulationFolder()
+        {
+            try
+            {
+                if (File.Exists(SimulationFolderFilePath))
+                {
+                    string folder = File.ReadAllText(SimulationFolderFilePath, Encoding.UTF8).Trim();
+                    return string.IsNullOrWhiteSpace(folder) ? null : folder;
+                }
+            }
+            catch (Exception exception)
+            {
+                Debug.WriteLine("시뮬레이션 폴더 읽기 실패: " + exception.Message);
+            }
+
+            return null;
+        }
         public static List<InspectionManager> InspectionManagers { get; } =
             new List<InspectionManager>();
         public static Dictionary<string, CogToolBlock> tools { get; } =
@@ -75,6 +161,8 @@ namespace FAVIS
                     "--include <항목>: 개발 모드에서 지정한 항목만 켭니다.\n" +
                     "--exclude <항목>: 개발 모드에서 지정한 항목만 끕니다.\n" +
                     "--setup: --include None과 동일하며 메인 화면만 엽니다.\n" +
+                    "--simulate <폴더>: 시뮬레이션 모드. 저장된 검사 이미지 폴더(제품 폴더 또는 날짜 폴더)를 촬영 대신 쓰고,\n" +
+                    "   PLC 트리거는 Test 창에서 줍니다. 실제 PLC/카메라/조명에는 접속하지 않습니다.\n" +   //2026-11-30 추가
                     "--help: 사용법을 표시하고 종료합니다.\n\n" +
                     "항목 (쉼표로 구분, 대소문자 무시):\n" +
                     "DeeDiim: DSDM 처리 초기화\n" +
@@ -82,6 +170,7 @@ namespace FAVIS
                     "Light: 외부 조명 사용\n" +
                     "PLC: PLC 연결\n" +
                     "Camera: DeediimGrabber / HikGrabber 사용\n" +
+                    "Surface: 외부 표면 검사 서버(SurfaceInspect) 실행\n" +   //2026-11-24 추가
                     "All: 모든 항목 / None: 항목 없음\n\n" +
                     "예:\n" +
                     "MotorCoreVision.exe --include Cognex,Camera\n" +
@@ -97,24 +186,68 @@ namespace FAVIS
                 return;
             }
 
-            try
+            //2026-11-30 추가: 시뮬레이션 모드 인수 (--simulate <폴더>). 지정하면 다른 개발 모드 인수는 쓰지 않는다.
+            int simulateIndex = Array.FindIndex(e.Args, argument =>
+                string.Equals(argument, "--simulate", StringComparison.OrdinalIgnoreCase));
+            if (simulateIndex >= 0)
             {
-                ConfigureDevelopmentMode(e.Args);
+                string simulationPath = simulateIndex + 1 < e.Args.Length ? e.Args[simulateIndex + 1] : null;
+                string simulationError = null;
+                if (string.IsNullOrWhiteSpace(simulationPath) || simulationPath.StartsWith("--", StringComparison.Ordinal))
+                {
+                    simulationError = "--simulate 뒤에 시뮬레이션 이미지 폴더를 지정하세요.\n예: MotorCoreVision.exe --simulate \"D:\\Images\\2026\\11\\28\"";
+                }
+                else if (!Directory.Exists(simulationPath))
+                {
+                    simulationError = "시뮬레이션 이미지 폴더를 찾을 수 없습니다.\n" + simulationPath;
+                }
+                else if (FileGrabber.FindProductFolders(simulationPath).Count == 0)
+                {
+                    simulationError =
+                        "시뮬레이션 이미지 폴더에서 제품 폴더를 찾지 못했습니다.\n" +
+                        "검사 이미지 저장 구조와 같이 '제품 폴더\\시퀀스 번호(1, 2, ...)\\이미지' 형태여야 합니다.\n" + simulationPath;
+                }
+
+                if (simulationError != null)
+                {
+                    MessageBox.Show(simulationError, "실행 인수 오류", MessageBoxButton.OK, MessageBoxImage.Error);
+                    Shutdown(1);
+                    return;
+                }
+
+                IsSimulation = true;
+                SimulationImagePath = Path.GetFullPath(simulationPath);
+                IsDevelopmentMode = true;
+                CurrentDevelopmentMode = DevelopmentMode.Cognex | DevelopmentMode.Camera | DevelopmentMode.Surface;
+                RestartArguments = "--simulate \"" + SimulationImagePath + "\"";
             }
-            catch (ArgumentException exception)
+            else
             {
-                MessageBox.Show(
-                    exception.Message,
-                    "실행 인수 오류",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Error);
-                Shutdown(1);
-                return;
+                try
+                {
+                    ConfigureDevelopmentMode(e.Args);
+                }
+                catch (ArgumentException exception)
+                {
+                    MessageBox.Show(
+                        exception.Message,
+                        "실행 인수 오류",
+                        MessageBoxButton.OK,
+                        MessageBoxImage.Error);
+                    Shutdown(1);
+                    return;
+                }
             }
 
             base.OnStartup(e);
 
-            if (!IsDevelopmentMode || IsDevelopmentComponentEnabled(DevelopmentMode.DeeDiim))
+            // SurfFinder는 DeeDiim 검사 알고리즘뿐 아니라 DeeDiim 센서 촬영(DeediimGrabber)에도 필요하다.
+            // 그래서 DeeDiim 검사를 끄더라도 카메라를 켜면 SurfFinder는 시작한다.
+            // (DeeDiim Process 로드는 LoadInspectionComponents에서 DeeDiim 항목으로만 결정된다.)
+            if (!IsSimulation &&   //2026-11-30 추가: 시뮬레이션은 실제 카메라(SurfFinder)를 쓰지 않음
+                (!IsDevelopmentMode ||
+                IsDevelopmentComponentEnabled(DevelopmentMode.DeeDiim) ||
+                IsDevelopmentComponentEnabled(DevelopmentMode.Camera)))
             {
                 _splashWindow = new SplashWindow();
                 _splashWindow.Show();
@@ -122,6 +255,48 @@ namespace FAVIS
 
                 await EnsureSurfFinderViewerReadyAsync();
                 ReportStartupProgress(20, "SurfFinder 초기화가 완료되었습니다.");
+            }
+
+            //2026-11-24 추가: 외부 표면 검사 서버(SurfaceInspect) 시작 (사용법.txt: 프로그램 시작 시 서버로 실행)
+            //  작업 스레드에서 띄우고 예열(최대 60초)이 끝날 때까지 기다린다 → 그동안 화면이 멈추지 않음.
+            //  실패해도 프로그램은 계속 실행한다. 검사 요청 때 클라이언트가 서버를 다시 띄우고 한 번 더 시도한다.
+            //2026-11-28 변경: 내경 PC(#65B)는 외부 표면 검사(SIDE)를 쓰지 않으므로 SurfaceInspect 서버를 띄우지 않는다
+            if (IsDevelopmentComponentEnabled(DevelopmentMode.Surface) && !InternalSurfaceInspectService.IsInternalPc)
+            {
+                ReportStartupProgress(22, "외부 표면 검사 서버(SurfaceInspect)를 시작하는 중입니다.");
+                bool surfaceReady = await SurfaceInspectService.StartAsync();
+                if (surfaceReady)
+                {
+                    ReportStartupProgress(25, "외부 표면 검사 서버가 준비되었습니다.");
+                }
+                else
+                {
+                    MessageBox.Show(
+                        SurfaceInspectService.LastError,
+                        "검사 서버 시작 실패",
+                        MessageBoxButton.OK,
+                        MessageBoxImage.Warning);
+                }
+            }
+
+            //2026-11-28 추가: 내경 검사 서버(InternalSurfaceInspect) 시작 - PC 이름이 #65B(내경 PC)일 때만
+            //  (#65A, #65C는 위의 SurfaceInspect만 실행)
+            if (IsDevelopmentComponentEnabled(DevelopmentMode.Surface) && InternalSurfaceInspectService.IsInternalPc)
+            {
+                ReportStartupProgress(26, "내경 검사 서버(InternalSurfaceInspect)를 시작하는 중입니다.");
+                bool internalReady = await InternalSurfaceInspectService.StartAsync();
+                if (internalReady)
+                {
+                    ReportStartupProgress(28, "내경 검사 서버가 준비되었습니다.");
+                }
+                else
+                {
+                    MessageBox.Show(
+                        InternalSurfaceInspectService.LastError,
+                        "내경 검사 서버 시작 실패",
+                        MessageBoxButton.OK,
+                        MessageBoxImage.Warning);
+                }
             }
 
             var mainWindow = new MainWindow();
@@ -175,7 +350,7 @@ namespace FAVIS
                     {
                         throw new ArgumentException(
                             $"알 수 없는 DevelopmentMode 항목: '{trimmedName}'\n" +
-                            "사용 가능: DeeDiim, Cognex, Light, PLC, Camera, All, None");
+                            "사용 가능: DeeDiim, Cognex, Light, PLC, Camera, Surface, All, None");   //2026-11-24 변경: Surface 추가
                     }
 
                     DevelopmentMode parsedMode =
@@ -196,13 +371,18 @@ namespace FAVIS
             }
 
             IsDevelopmentMode = true;
+            // --setup: 장비(PLC, 조명, 카메라)는 끄고, 수동 검사를 위해 Cognex(VPP) 검사기는 켠다.
             CurrentDevelopmentMode = option == "--exclude"
                 ? DevelopmentMode.All & ~mode
-                : mode;
+                : option == "--setup"
+                    ? DevelopmentMode.Cognex
+                    : mode;
             RestartArguments = option == "--setup"
                 ? option
                 : option + " " + mode.ToString().Replace(" ", string.Empty);
         }
+
+        //2026-11-24 변경: 사용법.txt 예제(ImageProc 생성자)는 OnStartup의 SurfaceInspectService.StartAsync()로 옮김
 
         public static bool IsDevelopmentComponentEnabled(DevelopmentMode component)
         {
@@ -447,11 +627,15 @@ namespace FAVIS
                     {
                         ReportStartupProgress(50, $"ToolBlock 로드 중: {toolPath.Key}");
                         tools.Add(toolPath.Key, LoadToolBlock(toolPath.Key, toolPath.Value));
+                        RegisterUvDisplay(toolPath.Key, toolPath.Value); //2026-11-23 추가: 프로그램 내장 UV 툴 등록
                     }
                 }
 
                 bool initializeDeeDiim =
                     IsDevelopmentComponentEnabled(DevelopmentMode.DeeDiim);
+                //2026-11-24 추가: SIDE는 표면 검사(SurfaceInspect)로 판정 → Surface가 켜져 있으면 디딤 JSON을 읽지 않고 SIDE 검사기를 만든다
+                bool useSurfaceForSide =
+                    IsDevelopmentComponentEnabled(DevelopmentMode.Surface);
                 bool initializeCamera =
                     IsDevelopmentComponentEnabled(DevelopmentMode.Camera);
 
@@ -484,12 +668,13 @@ namespace FAVIS
                 }
 
                 if (!initializeDeeDiim &&
+                    !useSurfaceForSide &&   //2026-11-24 추가
                     !IsDevelopmentComponentEnabled(DevelopmentMode.Cognex))
                 {
                     return;
                 }
 
-                if (initializeDeeDiim)
+                if (initializeDeeDiim && !useSurfaceForSide)   //2026-11-24 변경: 표면 검사 사용 시 디딤 JSON 로드 안 함
                 {
                     foreach (SequenceConfig sequence in configuration.Sequences)
                     {
@@ -514,7 +699,7 @@ namespace FAVIS
                     var pathResolver = resolvers[sequence.Name];
                     if (pathResolver.IsVisionPro
                         ? !IsDevelopmentComponentEnabled(DevelopmentMode.Cognex)
-                        : !initializeDeeDiim)
+                        : !(initializeDeeDiim || useSurfaceForSide))   //2026-11-24 변경: 표면 검사만 켜져 있어도 SIDE 검사기 생성
                     {
                         continue;
                     }
@@ -624,7 +809,8 @@ namespace FAVIS
                 throw new AggregateException($"시퀀스 '{sequence.Name}' Process 해제에 실패했습니다.", errors);
             }
 
-            if (resolver.IsVisionPro)
+            //2026-11-24 변경: 표면 검사 사용 시 SIDE 디딤 JSON을 다시 읽지 않음
+            if (resolver.IsVisionPro || IsDevelopmentComponentEnabled(DevelopmentMode.Surface))
             {
                 return;
             }
@@ -729,6 +915,22 @@ namespace FAVIS
             tools.Remove(sequence.Name);
             previous?.Dispose();
             tools.Add(sequence.Name, LoadToolBlock(sequence.Name, path));
+            RegisterUvDisplay(sequence.Name, path); //2026-11-23 추가: 전체 적용/다시 불러오기 때 UV 설정도 다시 읽음
+        }
+
+        //2026-11-23 추가: VPP 시퀀스를 UV 디스플레이로 등록한다. UvSetting 폴더가 있으면 그 설정으로 검사한다.
+        private static void RegisterUvDisplay(string sequenceName, string vppPath)
+        {
+            try
+            {
+                int index = UvVisionHeader.Register(sequenceName, vppPath);
+                Debug.WriteLine($"[UV] {sequenceName} -> Display {index + 1}, 프로그램 툴 사용={UvVisionHeader.mb_UseSetting[index]}");
+            }
+            catch (Exception ex)
+            {
+                // UV 설정을 못 읽어도 기존 VPP 검사는 계속한다.
+                Debug.WriteLine($"[UV] {sequenceName} 설정 불러오기 실패: {ex.Message}");
+            }
         }
 
         private static void DisposeToolBlocks(List<Exception> errors)
@@ -827,6 +1029,37 @@ namespace FAVIS
             }
 
             InspectionManagers.Clear();
+
+            //2026-11-24 추가: 외부 표면 검사 서버 종료 (사용법.txt: Close 시 서버 삭제)
+            try
+            {
+                SurfaceInspectService.Stop();
+            }
+            catch (Exception exception)
+            {
+                if (cleanupErrors == null)
+                {
+                    cleanupErrors = new List<Exception>();
+                }
+
+                cleanupErrors.Add(exception);
+            }
+
+            //2026-11-28 추가: 내경 검사 서버 종료
+            try
+            {
+                InternalSurfaceInspectService.Stop();
+            }
+            catch (Exception exception)
+            {
+                if (cleanupErrors == null)
+                {
+                    cleanupErrors = new List<Exception>();
+                }
+
+                cleanupErrors.Add(exception);
+            }
+
             var toolCleanupErrors = new List<Exception>();
             DisposeProcesses(dicProcesses.Keys.ToList(), toolCleanupErrors);
             DisposeToolBlocks(toolCleanupErrors);
@@ -848,6 +1081,23 @@ namespace FAVIS
                     "종료 오류",
                     MessageBoxButton.OK,
                     MessageBoxImage.Error);
+            }
+
+            //2026-11-30 추가: 모드 전환 재시작 - 정리가 끝난 뒤 새 프로그램을 띄운다
+            if (_pendingRestartArguments != null)
+            {
+                try
+                {
+                    Process.Start(Process.GetCurrentProcess().MainModule.FileName, _pendingRestartArguments);
+                }
+                catch (Exception exception)
+                {
+                    MessageBox.Show(
+                        "프로그램을 다시 시작하지 못했습니다. 직접 실행해 주세요.\n" + exception.Message,
+                        "재시작 오류",
+                        MessageBoxButton.OK,
+                        MessageBoxImage.Error);
+                }
             }
 
             base.OnExit(e);

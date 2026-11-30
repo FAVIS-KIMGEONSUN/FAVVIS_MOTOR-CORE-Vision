@@ -31,7 +31,7 @@ namespace FAVIS
         private ObservableCollection<SequenceStatusItem> _seqStatusItems;
         private Mat _displayImage;
         private readonly IGrabber _grabber;
-        private readonly MvsLightController _lightController;
+        private readonly ILightController _lightController;   //2026-11-30 변경: 시뮬레이션 조명도 받도록 인터페이스로 (원래 MvsLightController)
         private readonly InspectionService _inspectionService;
         private InspectionConfig _inspectionConfiguration;
         private readonly List<FrameworkElement> _displayControls = new List<FrameworkElement>();
@@ -42,6 +42,10 @@ namespace FAVIS
         private Task _inspectionTask;
         private int _currentModelNo;
         private ulong _lastInspectionSequenceNo;
+        private int _lastTriggeredStep;
+
+        //2026-11-25 추가: 종합 판정용 스텝별 결과 (스텝 번호 → 합격 여부). 스텝 1이 시작되면 비우고, 다시 검사하는 스텝 이후 결과는 지운다.
+        private readonly Dictionary<int, bool> _stepResults = new Dictionary<int, bool>();
         private string _currentInspectionFolderName;
         private string _currentInspectionSerialNo;
         private DateTime _currentInspectionFolderDate;
@@ -49,6 +53,15 @@ namespace FAVIS
         private bool _isLogCountUpdatePending;
         private bool _isWaitingForLogItemContainer;
         private int _reportedSaveFailureCount;
+
+        //2026-11-28 추가: AUTO 대기 알림 - AUTO 상태에서 트리거를 기다리는 시간이 길어지면 검사를 막지 않는 알림 창을 띄운다
+        //  (작업자가 프로그램이 멈춘 건지 기다리는 건지 알 수 있게). 다음 트리거가 오거나 AUTO가 끝나면 창은 저절로 닫힌다.
+        private bool _isWaitingForTrigger;
+        private DateTime _waitingSince;
+        private System.Windows.Window _autoIdleWindow;
+
+        //2026-11-30 추가: 지금 검사 중인 트리거 정보 (오류로 AUTO가 멈출 때 어느 제품/스텝인지 알리기 위해)
+        private PlcInputData _currentCycleInput;
 
         private static readonly string InitialImagePath =
             Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "logo.png");
@@ -59,6 +72,11 @@ namespace FAVIS
             App app = Application.Current as App;
             app?.ReportStartupProgress(30, "검사 설정을 불러오는 중입니다.");
             _inspectionConfiguration = LoadInspectionConfiguration();
+            //2026-11-30 추가: 시뮬레이션 결과는 실제 저장 폴더와 섞이지 않게 실행 폴더\SimulationOutput 에 저장 (설정 파일은 바꾸지 않음)
+            if (App.IsSimulation)
+            {
+                _inspectionConfiguration.ImageSavePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "SimulationOutput");
+            }
             _lastInspectionSequenceNo = InspectionSequenceStore.LoadLastSequenceNo();
             bool usePlc = App.IsDevelopmentComponentEnabled(DevelopmentMode.PLC);
             _plc = usePlc ? (PlcController)new LsPLC() : new TestPLC();
@@ -71,18 +89,37 @@ namespace FAVIS
             }
             PLCStatusText.Text = _plc.Connected ? "CONNECTED" : "DISCONNECTED";
             PcNameTitleText.Text = $"[{_inspectionConfiguration.PcName}]";
-            _grabber = App.IsDevelopmentComponentEnabled(DevelopmentMode.Camera)
-                ? GrabberFactory.Create(_inspectionConfiguration.Grabbers, null)
-                : null;
-            _lightController = App.IsDevelopmentComponentEnabled(DevelopmentMode.Light)
-                ? new MvsLightController(boardIndex: 0, channelIndex: 0)
-                : null;
+            //2026-11-30 추가: 시뮬레이션 모드는 저장 이미지 폴더를 카메라로, 조명은 가짜로 쓴다
+            if (App.IsSimulation)
+            {
+                PcNameTitleText.Text += "   ■ SIMULATION";
+                PcNameTitleText.Foreground = Brushes.OrangeRed;
+                _grabber = new FileGrabber(App.SimulationImagePath);
+                _lightController = new SimulationLightController();
+            }
+            else
+            {
+                _grabber = App.IsDevelopmentComponentEnabled(DevelopmentMode.Camera)
+                    ? GrabberFactory.Create(_inspectionConfiguration.Grabbers, null)
+                    : null;
+                _lightController = App.IsDevelopmentComponentEnabled(DevelopmentMode.Light)
+                    ? new MvsLightController(boardIndex: 0, channelIndex: 0)
+                    : null;
+            }
             
             // TickManager 초기화
             _tickManager = new TickManager(50); // 50ms 주기
             if (usePlc && _plc is ITickable tickablePlc)
             {
                 _tickManager.Register(tickablePlc);
+            }
+
+            //2026-11-23 추가: PLC 끊김/재연결을 로그에 남긴다
+            if (_plc is LsPLC lsPlc)
+            {
+                lsPlc.ConnectionChanged += (connected, message) =>
+                    Dispatcher.BeginInvoke(new Action(() =>
+                        AddLog($"[{DateTime.Now:HH:mm:ss.fff}] {message}")));
             }
             
             app?.ReportStartupProgress(50, "화면을 구성하는 중입니다.");
@@ -150,7 +187,8 @@ namespace FAVIS
 
                     return images;
                 }
-                catch (InvalidOperationException exception)
+                //2026-11-30 변경: 원래 InvalidOperationException만 재시도 → 프레임 시간 초과(TimeoutException) 등은 바로 시작 실패였음
+                catch (Exception exception) when (!(exception is OperationCanceledException))
                 {
                     TimeSpan remaining = timeout - timer.Elapsed;
                     string message =
@@ -413,7 +451,8 @@ namespace FAVIS
                 }
                 else
                 {
-                    display = new ZoomPanDisplay { Opacity = 0.8 };
+                    //2026-11-25 변경: 메인 창 디스플레이는 썸네일 줄 없이 이미지만 크게 표시
+                    display = new ZoomPanDisplay { Opacity = 0.8, ShowThumbnails = false };
                 }
 
                 panel.Children.Add(display);
@@ -542,7 +581,8 @@ namespace FAVIS
             CurrentSeqText.Text = "5746";
             TackTimeText.Text = "00:00.00";
             PLCStatusText.Text = "CONNECTED";
-            ResultText.Text = "OK";
+            //2026-11-25 변경: 종합 판정 라벨은 검사 전에는 비워 둔다 (이전에는 샘플 값 OK가 어둡게 남아 있었음)
+            ResultText.Text = string.Empty;
             ResultText.Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0, 0, 0));
             SetCurrentStatus("STOP", Brushes.Orange);
         }
@@ -649,6 +689,26 @@ namespace FAVIS
             SetIoIndicator(PcOkIndicator, _plc.Ok);
             SetIoIndicator(PcNgIndicator, _plc.Ng);
             SetIoIndicator(PcCompleteIndicator, _plc.Complete);
+            UpdatePlcConnectionStatus(); //2026-11-23 추가: PLC 연결 상태 실시간 표시
+        }
+
+        //2026-11-23 추가: PLC 상태 글자/색을 실제 연결 상태로 갱신 (원래는 항상 CONNECTED로 고정 표시)
+        /// <summary>
+        /// 원래는 시작할 때만 표시해서 통신이 끊겨도 CONNECTED로 남아 있었다. 실제 연결 상태로 갱신한다.
+        /// </summary>
+        private void UpdatePlcConnectionStatus()
+        {
+            bool connected = _plc.Connected;
+            string text = connected ? "CONNECTED" : "DISCONNECTED";
+            if (PLCStatusText.Text != text)
+            {
+                PLCStatusText.Text = text;
+            }
+
+            if (PLCStatusText.Parent is System.Windows.Controls.Border border)
+            {
+                border.Background = connected ? Brushes.LimeGreen : Brushes.Red;
+            }
         }
 
         private static void SetIoIndicator(System.Windows.Controls.Border indicator, bool enabled)
@@ -719,6 +779,83 @@ namespace FAVIS
         private void ClockTimer_Tick(object sender, EventArgs e)
         {
             UpdateDateTime();
+            CheckAutoIdle();   //2026-11-28 추가: AUTO 대기 알림 (1초마다 확인)
+        }
+
+        //2026-11-28 추가: AUTO 대기 알림 확인. 트리거 대기 시간이 설정(기본 10분)을 넘으면 알림 창을 띄우고, 떠 있으면 내용을 갱신한다.
+        private void CheckAutoIdle()
+        {
+            bool autoRunning = _inspectionTask != null && !_inspectionTask.IsCompleted;
+            int minutes = AutoIdleSetting.Minutes;
+            if (!autoRunning || !_isWaitingForTrigger || minutes <= 0)
+            {
+                CloseAutoIdleWindow();
+                return;
+            }
+
+            TimeSpan waited = DateTime.Now - _waitingSince;
+            if (_autoIdleWindow == null && waited.TotalMinutes < minutes)
+            {
+                return;
+            }
+
+            if (_autoIdleWindow == null)
+            {
+                ShowAutoIdleWindow();
+                AddLog($"[{DateTime.Now:HH:mm:ss}] AUTO 대기 알림: {minutes}분 넘게 검사 요청(트리거)이 없습니다.");
+            }
+        }
+
+        //2026-11-28 변경: 창에는 "검사 대기 중" 문구와 [확인] 버튼만 표시
+        private void ShowAutoIdleWindow()
+        {
+            var okButton = new Button { Content = "확인", Width = 100, Height = 34, HorizontalAlignment = HorizontalAlignment.Center };
+            okButton.Click += (s, e) =>
+            {
+                // 확인을 누르면 지금부터 다시 설정 시간만큼 기다린 뒤에 또 알린다
+                _waitingSince = DateTime.Now;
+                CloseAutoIdleWindow();
+            };
+
+            var panel = new StackPanel { Margin = new Thickness(30, 24, 30, 20) };
+            panel.Children.Add(new TextBlock
+            {
+                Text = "검사 대기 중",
+                FontSize = 28,
+                FontWeight = FontWeights.Bold,
+                Foreground = Brushes.Gold,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, 0, 0, 20)
+            });
+            panel.Children.Add(okButton);
+
+            _autoIdleWindow = new System.Windows.Window
+            {
+                Title = "검사 대기 중",
+                Content = panel,
+                SizeToContent = SizeToContent.WidthAndHeight,
+                ResizeMode = ResizeMode.NoResize,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                Background = new SolidColorBrush(Color.FromRgb(0x22, 0x22, 0x22)),
+                Owner = this,
+                ShowInTaskbar = false,
+                Topmost = true,
+                ShowActivated = false   // 작업자가 쓰던 창의 포커스를 빼앗지 않음
+            };
+            _autoIdleWindow.Closed += (s, e) => _autoIdleWindow = null;
+            _autoIdleWindow.Show();   // 모달이 아님 → 자동 검사는 계속 돈다
+        }
+
+        private void CloseAutoIdleWindow()
+        {
+            if (_autoIdleWindow == null)
+            {
+                return;
+            }
+
+            System.Windows.Window window = _autoIdleWindow;
+            _autoIdleWindow = null;
+            window.Close();
         }
 
         private void UpdateDateTime()
@@ -735,7 +872,7 @@ namespace FAVIS
 
         private async void AutoButton_Click(object sender, RoutedEventArgs e)
         {
-            if (!App.IsDevelopmentComponentEnabled(DevelopmentMode.PLC))
+            if (!App.IsDevelopmentComponentEnabled(DevelopmentMode.PLC) && !App.IsSimulation)   //2026-11-30 변경: 시뮬레이션은 가상 PLC로 AUTO 허용
             {
                 MessageBox.Show(
                     this,
@@ -754,11 +891,16 @@ namespace FAVIS
             _inspectionCancellation = new CancellationTokenSource();
             AddLog("[" + DateTime.Now.ToString("HH:mm:ss") + "] Auto Inspection Started");
 
-            ResetSequenceStatus();
+            //2026-11-25 변경: 시퀀스 상태 표시는 종합 판정과 함께만 초기화한다(새 제품 스텝1 / 재검사 스텝부터)
+            //ResetSequenceStatus();
             SetCurrentStatus("AUTO", Brushes.Yellow);
             _plc.WriteBits(PcBits.Ready);
             _inspectionTask = RunAutoInspectionAsync(_inspectionCancellation.Token);
 
+            //2026-11-30 추가: 오류로 멈췄을 때 알림 창/로그 파일용
+            Exception autoError = null;
+            PlcInputData errorInput = null;
+            DateTime errorTime = DateTime.Now;
             try
             {
                 await _inspectionTask;
@@ -774,6 +916,9 @@ namespace FAVIS
                 ResultText.Foreground = Brushes.Red;
                 SetCurrentStatus("STOP", Brushes.Orange);
                 AddLog($"[{DateTime.Now:HH:mm:ss}] Auto Inspection Error: {ex.Message}");
+                autoError = ex;
+                errorInput = _currentCycleInput;
+                errorTime = DateTime.Now;
             }
             finally
             {
@@ -781,6 +926,223 @@ namespace FAVIS
                 _inspectionCancellation.Dispose();
                 _inspectionCancellation = null;
                 _inspectionTask = null;
+                _currentCycleInput = null;
+            }
+
+            //2026-11-30 추가: 오류로 AUTO가 멈추면 원인별 안내 창을 띄우고 Logs 폴더에 기록한다.
+            //  (PLC 비트 정리가 끝난 뒤에 띄운다 → 창이 떠 있는 동안 PLC에 Busy가 남지 않음)
+            if (autoError != null)
+            {
+                ReportAutoStopError(autoError, errorInput, errorTime);
+            }
+        }
+
+        //2026-11-30 추가: AUTO 오류 정지 원인 분류
+        private sealed class AutoStopReason
+        {
+            public string Category;
+            public string Guide;
+        }
+
+        private AutoStopReason ClassifyAutoStopError(Exception error)
+        {
+            var messages = new StringBuilder();
+            bool isFileError = false;
+            for (Exception e = error; e != null; e = e.InnerException)
+            {
+                messages.Append(e.Message).Append(' ');
+                if (e is IOException || e is UnauthorizedAccessException)
+                {
+                    isFileError = true;
+                }
+
+                if (e is AggregateException aggregate)
+                {
+                    foreach (Exception inner in aggregate.InnerExceptions)
+                    {
+                        messages.Append(inner.Message).Append(' ');
+                        if (inner is IOException || inner is UnauthorizedAccessException)
+                        {
+                            isFileError = true;
+                        }
+                    }
+                }
+            }
+
+            string text = messages.ToString();
+            bool Has(string keyword) => text.IndexOf(keyword, StringComparison.OrdinalIgnoreCase) >= 0;
+
+            if (Has("ModelNo"))
+            {
+                return new AutoStopReason
+                {
+                    Category = "모델 번호 오류",
+                    Guide = "PLC에서 받은 모델 번호가 없거나 프로그램에 등록되지 않았습니다.\n" +
+                            "[Model] 화면에서 모델을 등록했는지, PLC 모델 번호가 맞는지 확인한 뒤 AUTO를 누르세요."
+                };
+            }
+
+            if (Has("StepNo"))
+            {
+                return new AutoStopReason
+                {
+                    Category = "스텝 번호 오류",
+                    Guide = "PLC에서 받은 스텝 번호에 해당하는 검사가 설정에 없습니다.\n" +
+                            "PLC 스텝 번호와 검사 설정(System)을 확인한 뒤 AUTO를 누르세요."
+                };
+            }
+
+            if (isFileError || Has("저장") || Has("디스크"))
+            {
+                string freeSpace = string.Empty;
+                try
+                {
+                    string root = Path.GetPathRoot(ResolveImageSavePath(_inspectionConfiguration.ImageSavePath));
+                    if (!string.IsNullOrEmpty(root))
+                    {
+                        var drive = new DriveInfo(root);
+                        freeSpace = $"\n(현재 {drive.Name} 남은 공간: {drive.AvailableFreeSpace / (1024.0 * 1024 * 1024):F1} GB)";
+                    }
+                }
+                catch
+                {
+                }
+
+                return new AutoStopReason
+                {
+                    Category = "파일 저장 오류",
+                    Guide = "검사 영상 또는 결과 파일을 저장하지 못했습니다.\n" +
+                            "저장 드라이브의 남은 공간과 폴더 상태를 확인한 뒤 AUTO를 누르세요." + freeSpace
+                };
+            }
+
+            if (Has("표면 검사") || Has("내경 검사") || Has("SurfaceInspect"))
+            {
+                string server = Has("내경") || Has("InternalSurfaceInspect") ? "내경 검사" : "SIDE 표면 검사";
+                return new AutoStopReason
+                {
+                    Category = server + " 서버 오류",
+                    Guide = server + " 프로그램이 응답하지 않거나 오류를 돌려주었습니다.\n" +
+                            "검사 서버는 자동으로 다시 시작됩니다. 30초~1분 정도 기다린 뒤 AUTO를 누르세요.\n" +
+                            "계속 반복되면 프로그램을 다시 실행하세요."
+                };
+            }
+
+            if (Has("Deediim") || Has("Hikvision") || Has("Grab") || Has("촬영") || Has("카메라"))
+            {
+                return new AutoStopReason
+                {
+                    Category = "카메라 촬영 오류",
+                    Guide = "카메라에서 영상을 받지 못했습니다.\n" +
+                            "카메라 전원/케이블과 SurfFinder 프로그램 상태를 확인한 뒤 AUTO를 누르세요."
+                };
+            }
+
+            if (Has("조명"))
+            {
+                return new AutoStopReason
+                {
+                    Category = "조명 제어 오류",
+                    Guide = "외부 조명을 켜거나 끄지 못했습니다.\n조명 컨트롤러 전원/케이블을 확인한 뒤 AUTO를 누르세요."
+                };
+            }
+
+            return new AutoStopReason
+            {
+                Category = "검사 오류",
+                Guide = "예상하지 못한 오류로 자동 검사가 정지되었습니다.\n아래 오류 내용을 확인한 뒤 AUTO를 누르세요."
+            };
+        }
+
+        private void ReportAutoStopError(Exception error, PlcInputData input, DateTime errorTime)
+        {
+            AutoStopReason reason = ClassifyAutoStopError(error);
+            string stepText = input != null ? input.StepNo.ToString() : "-";
+            string serialText = input != null && !string.IsNullOrWhiteSpace(input.SerialNo) ? input.SerialNo.Trim() : "-";
+            string modelText = input != null ? input.ModelNo.ToString() : "-";
+            string detail = error.GetBaseException().Message;
+
+            string logPath = WriteAutoStopLog(error, reason, input, errorTime);
+            AddLog($"[{errorTime:HH:mm:ss}] AUTO 정지 - {reason.Category}: {detail}");
+
+            var panel = new StackPanel { Margin = new Thickness(30, 24, 30, 20), MaxWidth = 640 };
+            panel.Children.Add(new TextBlock
+            {
+                Text = "자동 검사가 정지되었습니다",
+                FontSize = 26,
+                FontWeight = FontWeights.Bold,
+                Foreground = Brushes.Red,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, 0, 0, 14)
+            });
+            panel.Children.Add(new TextBlock
+            {
+                Text = reason.Category,
+                FontSize = 20,
+                FontWeight = FontWeights.Bold,
+                Foreground = Brushes.Gold,
+                Margin = new Thickness(0, 0, 0, 10)
+            });
+            panel.Children.Add(new TextBlock
+            {
+                Text = reason.Guide,
+                FontSize = 15,
+                Foreground = Brushes.White,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 14)
+            });
+            panel.Children.Add(new TextBlock
+            {
+                Text = $"발생 시각: {errorTime:yyyy-MM-dd HH:mm:ss}\n" +
+                       $"Step: {stepText}    Serial: {serialText}    Model: {modelText}\n" +
+                       $"오류 내용: {detail}" +
+                       (logPath != null ? $"\n기록: {logPath}" : string.Empty),
+                FontSize = 12,
+                Foreground = Brushes.LightGray,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 18)
+            });
+
+            var window = new System.Windows.Window
+            {
+                Title = "자동 검사 정지 - " + reason.Category,
+                SizeToContent = SizeToContent.WidthAndHeight,
+                ResizeMode = ResizeMode.NoResize,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                Background = new SolidColorBrush(Color.FromRgb(0x22, 0x22, 0x22)),
+                Owner = this,
+                ShowInTaskbar = false,
+                Topmost = true
+            };
+
+            var okButton = new Button { Content = "확인", Width = 100, Height = 34, HorizontalAlignment = HorizontalAlignment.Center, IsDefault = true };
+            okButton.Click += (s, e) => window.Close();
+            panel.Children.Add(okButton);
+            window.Content = panel;
+            window.ShowDialog();   // AUTO는 이미 멈춘 상태 → 작업자가 확인할 때까지 띄워 둔다
+        }
+
+        //2026-11-30 추가: Logs\AutoStop_yyyyMMdd.log 에 정지 원인과 예외 전체 내용을 남긴다. 실패해도 무시.
+        private static string WriteAutoStopLog(Exception error, AutoStopReason reason, PlcInputData input, DateTime errorTime)
+        {
+            try
+            {
+                string directory = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Logs");
+                Directory.CreateDirectory(directory);
+                string path = Path.Combine(directory, $"AutoStop_{errorTime:yyyyMMdd}.log");
+                var text = new StringBuilder();
+                text.AppendLine("==================================================");
+                text.AppendLine($"시각: {errorTime:yyyy-MM-dd HH:mm:ss.fff}");
+                text.AppendLine($"분류: {reason.Category}");
+                text.AppendLine($"Model: {input?.ModelNo.ToString() ?? "-"}, Step: {input?.StepNo.ToString() ?? "-"}, Serial: {input?.SerialNo ?? "-"}");
+                text.AppendLine(error.ToString());
+                File.AppendAllText(path, text.ToString(), Encoding.UTF8);
+                return path;
+            }
+            catch (Exception exception)
+            {
+                Debug.WriteLine("AUTO 정지 로그 기록 실패: " + exception.Message);
+                return null;
             }
         }
 
@@ -832,8 +1194,30 @@ namespace FAVIS
             setupWindow.ShowDialog();
         }
 
+        //2026-11-30 추가: AUTO 중에는 Setup과 같은 문구로 막는다 (System/Model)
+        private bool BlockIfAutoRunning(string windowName)
+        {
+            if (_inspectionTask != null && !_inspectionTask.IsCompleted)
+            {
+                MessageBox.Show(
+                    this,
+                    $"자동 검사가 진행 중일 때는 {windowName}을 열 수 없습니다. 검사를 중지한 후 다시 시도하세요.",
+                    windowName,
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Information);
+                return true;
+            }
+
+            return false;
+        }
+
         private void SystemButton_Click(object sender, RoutedEventArgs e)
         {
+            if (BlockIfAutoRunning("System"))   //2026-11-30 추가: 검사 중 설정 저장 → 재시작 방지
+            {
+                return;
+            }
+
             var passwordWindow = new PasswordWindow
             {
                 Owner = this
@@ -876,13 +1260,20 @@ namespace FAVIS
                 _inspectionConfiguration.Grabbers,
                 _lightController)
             {
-                Owner = this
+                Owner = this,
+                //2026-11-30 추가: AUTO 중에는 모드 전환(재시작) 금지
+                IsAutoRunning = () => _inspectionTask != null && !_inspectionTask.IsCompleted
             };
             testWindow.Show();
         }
 
         private void ModelButton_Click(object sender, RoutedEventArgs e)
         {
+            if (BlockIfAutoRunning("Model"))   //2026-11-30 추가: 검사 중 모델 변경 방지
+            {
+                return;
+            }
+
             var modelWindow = new ModelManagementWindow
             {
                 Owner = this
@@ -898,9 +1289,9 @@ namespace FAVIS
 
         private static void RestartApplication()
         {
-            string executablePath = Process.GetCurrentProcess().MainModule.FileName;
-            Process.Start(executablePath, App.RestartArguments);
-            Application.Current.Shutdown();
+            //2026-11-30 변경: 현재 프로그램 정리가 끝난 뒤 새로 실행 (원래는 먼저 새 프로그램을 띄운 뒤 종료 →
+            //  새 프로그램이 띄운 검사 서버를 이전 프로그램이 종료하면서 꺼 버릴 수 있었음)
+            App.RestartWith(App.RestartArguments);
         }
 
         private void ReserveButton1_Click(object sender, RoutedEventArgs e)
@@ -1026,6 +1417,7 @@ namespace FAVIS
             {
                 PlcInputData input = await WaitForTriggerAsync(cancellationToken);
                 cancellationToken.ThrowIfCancellationRequested();
+                _currentCycleInput = input;   //2026-11-30 추가
 
                 //if (input.StepNo != expectedStepNo)
                 //{
@@ -1038,10 +1430,18 @@ namespace FAVIS
                 //}
 
                 EnsureCurrentModel(input.ModelNo);
+                bool isRetake = input.StepNo <= _lastTriggeredStep;
                 if (input.StepNo == 1)
                 {
                     ClearInspectionView();
                 }
+                else
+                {
+                    // 중간 step 시작/재검사: 해당 step 이후의 이전 결과를 지운다.
+                    ClearInspectionViewFromStep(input.StepNo, isRetake);
+                }
+
+                _lastTriggeredStep = input.StepNo;
 
                 string inspectionFolderName = ResolveInspectionFolderName(input);
                 AddLog($"[{DateTime.Now:HH:mm:ss}] Trigger - ModelNo:{input.ModelNo}, StepNo:{input.StepNo}, SerialNo:{input.SerialNo}");
@@ -1069,9 +1469,10 @@ namespace FAVIS
                 _tackTimer.Stop();
                 Timer_Tick(null, EventArgs.Empty);
                 _timer.Stop();
-                ResultText.Text = result.ResultText;
-                ResultText.Foreground = Brushes.Black;
-                ResultText.Background = result.IsPassed ? Brushes.LimeGreen : Brushes.Red;
+                //2026-11-25 변경: 라벨은 방금 끝난 스텝 하나가 아니라 전체 스텝을 합친 '종합 판정'을 표시한다.
+                //  (PLC로 보내는 OK/NG/Reject 신호는 아래에서 지금처럼 스텝별로 보낸다)
+                _stepResults[input.StepNo] = result.IsPassed;
+                UpdateOverallResult();
 
                 // 신호 순서: 1️⃣ RejectWord → 2️⃣ OK/NG + Complete
                 int rejectMask = CalculateRejectBitMask(result);
@@ -1081,6 +1482,12 @@ namespace FAVIS
                     PcBits.Ready |
                     (result.IsPassed ? PcBits.OK : PcBits.NG) |
                     PcBits.Complete);
+                LogPlcSignal(
+                    $"Step {input.StepNo} 결과 전송 -> {(result.IsPassed ? "OK" : "NG")} + Complete ON, " +
+                    $"Ready ON, Busy OFF, RejectMask=0x{rejectMask:X}");
+
+                // Complete는 CompletePulseMs 동안만 켜 둔다. 메인 루프는 기다리지 않고 바로 다음 트리거를 확인한다.
+                _ = ClearCompleteAfterDelayAsync(++_completeGeneration, input.StepNo);
 
                 if (App.IsDevelopmentComponentEnabled(DevelopmentMode.Camera) &&
                     IsLastInspectionStep(input.StepNo))
@@ -1088,10 +1495,23 @@ namespace FAVIS
                     string captureSerialNo = string.IsNullOrWhiteSpace(input.SerialNo)
                         ? inspectionFolderName
                         : input.SerialNo.Trim();
-                    await Dispatcher.InvokeAsync(
-                        () => SaveMainWindowImage(captureSerialNo),
-                        DispatcherPriority.ContextIdle,
-                        cancellationToken);
+                    //2026-11-28 변경: 화면 캡처 실패(창 최소화, 화면 잠금/화면보호기 등)는 로그만 남기고 검사는 계속한다.
+                    //  (원래는 예외가 자동 검사 루프 밖으로 나가 AUTO가 꺼졌음. PLC 결과 전송은 이미 끝난 뒤라 판정에는 영향 없음)
+                    try
+                    {
+                        await Dispatcher.InvokeAsync(
+                            () => SaveMainWindowImage(captureSerialNo),
+                            DispatcherPriority.ContextIdle,
+                            cancellationToken);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        AddLog($"[{DateTime.Now:HH:mm:ss}] 화면 캡처 저장 실패 (검사는 계속): {ex.Message}");
+                    }
                 }
                 AddLog($"[{DateTime.Now:HH:mm:ss}] Auto Inspection Completed - {result.ResultText}");
 
@@ -1213,7 +1633,8 @@ namespace FAVIS
             _plc.Complete = false;
             _plc.Ok = false;
             _plc.Ng = false;
-            ResetSequenceStatus();
+            //2026-11-25 변경: 시퀀스 상태 표시는 종합 판정과 함께만 초기화한다(새 제품 스텝1 / 재검사 스텝부터)
+            //ResetSequenceStatus();
             SetCurrentStatus("AUTO", Brushes.Yellow);
             AddLog($"[{DateTime.Now:HH:mm:ss}] Step sequence reset. Restart from Step 1.");
         }
@@ -1284,6 +1705,23 @@ namespace FAVIS
         private async Task<PlcInputData> WaitForTriggerAsync(CancellationToken cancellationToken)
         {
             SetCurrentStatus("AUTO", Brushes.Yellow);
+            _currentCycleInput = null;   //2026-11-30 추가: 트리거 대기 중에는 검사 중인 제품 없음
+            //2026-11-28 추가: AUTO 대기 알림 - 지금부터 트리거 대기 시간을 잰다
+            _waitingSince = DateTime.Now;
+            _isWaitingForTrigger = true;
+            try
+            {
+                return await WaitForTriggerCoreAsync(cancellationToken);
+            }
+            finally
+            {
+                _isWaitingForTrigger = false;
+                CloseAutoIdleWindow();
+            }
+        }
+
+        private async Task<PlcInputData> WaitForTriggerCoreAsync(CancellationToken cancellationToken)
+        {
 
             _plc.SetBits(PcBits.Ready);
             _plc.ClearBits(PcBits.Busy);
@@ -1293,7 +1731,8 @@ namespace FAVIS
                 cancellationToken.ThrowIfCancellationRequested();
                 if (_plc.Reset)
                 {
-                    ResetSequenceStatus();
+                    //2026-11-25 변경: 시퀀스 상태 표시는 종합 판정과 함께만 초기화한다(새 제품 스텝1 / 재검사 스텝부터)
+                    //ResetSequenceStatus();
                     _plc.WriteBits(PcBits.Ready);
                     await Task.Delay(50, cancellationToken);
                     continue;
@@ -1302,11 +1741,16 @@ namespace FAVIS
                 if (_plc.Trigger)
                 {
                     _plc.ReadInput();
+                    // 대기 중인 Complete 끄기 타이머가 이번 step 신호를 건드리지 않도록 무효화한다.
+                    _completeGeneration++;
+                    // 원래 동작: Busy만 켜고 Ready/Grab/OK/NG/Complete는 모두 끈다.
                     _plc.WriteBits(PcBits.Busy);
+                    LogPlcSignal("Trigger 감지 -> Busy ON (Ready/Complete/OK/NG/Grab OFF)");
                     return _plc.Input;
                 }
 
-                await Task.Delay(50, cancellationToken);
+                // 트리거 감지 지연을 줄이기 위해 짧게 확인한다(PLC 입력 갱신 주기는 TickManager 50ms).
+                await Task.Delay(TriggerPollIntervalMs, cancellationToken);
             }
         }
 
@@ -1315,14 +1759,52 @@ namespace FAVIS
             while (_plc.Trigger && !_plc.Reset)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                await Task.Delay(50, cancellationToken);
+                await Task.Delay(TriggerPollIntervalMs, cancellationToken);
             }
+
+            LogPlcSignal("Trigger 해제");
 
             if (_plc.Reset)
             {
-                ResetSequenceStatus();
+                //2026-11-25 변경: 시퀀스 상태 표시는 종합 판정과 함께만 초기화한다(새 제품 스텝1 / 재검사 스텝부터)
+                //ResetSequenceStatus();
                 _plc.ClearBits(PcBits.OK | PcBits.NG | PcBits.Complete);
             }
+        }
+
+        // PLC 트리거 상승/하강 확인 간격(ms)
+        private const int TriggerPollIntervalMs = 10;
+
+        // Complete 신호 유지 시간(ms). 이 시간이 지나면 Complete만 끈다(OK/NG는 다음 트리거 감지 시 정리).
+        private const int CompletePulseMs = 100;
+
+        // Complete 끄기 타이머 구분용. 새 결과 전송이나 다음 트리거 감지 시 증가한다.
+        private int _completeGeneration;
+
+        private async Task ClearCompleteAfterDelayAsync(int generation, int stepNo)
+        {
+            try
+            {
+                await Task.Delay(CompletePulseMs);
+
+                // 그 사이 다음 트리거가 들어왔으면(이미 Complete가 꺼졌거나 다음 step 신호) 아무것도 하지 않는다.
+                if (generation != _completeGeneration)
+                {
+                    return;
+                }
+
+                _plc.ClearBits(PcBits.Complete);
+                LogPlcSignal($"Step {stepNo} Complete OFF ({CompletePulseMs}ms 경과, OK/NG 유지)");
+            }
+            catch (Exception ex)
+            {
+                AddLog($"[{DateTime.Now:HH:mm:ss.fff}] PLC Complete OFF 실패: {ex.Message}");
+            }
+        }
+
+        private void LogPlcSignal(string message)
+        {
+            AddLog($"[{DateTime.Now:HH:mm:ss.fff}] PLC {message}");
         }
 
         private void UpdateInspectionProgress(InspectionProgress progress)
@@ -1354,6 +1836,15 @@ namespace FAVIS
                 _plc.Grab = true;
             }
 
+            // 시퀀스가 시작(촬영 시작)되면 해당 시퀀스의 이전 결과 표시를 초기화한다.
+            if (progress.SequenceIndex > 0 &&
+                progress.SequenceIndex <= _seqStatusItems.Count &&
+                progress.Stage == InspectionStage.Capturing &&
+                progress.Message == "촬영 중입니다.")
+            {
+                _seqStatusItems[progress.SequenceIndex - 1].Reset();
+            }
+
             if (progress.SequenceIndex > 0 &&
                 progress.SequenceIndex <= _seqStatusItems.Count &&
                 progress.Stage == InspectionStage.Completed)
@@ -1371,12 +1862,109 @@ namespace FAVIS
 
         private void ClearInspectionView()
         {
-            SetAllCameraImages(null);
+            ClearAllDisplays();
             ResetSequenceStatus();
             CurrentSeqText.Text = "-";
-            ResultText.Text = string.Empty;
-            ResultText.Foreground = Brushes.Black;
+            _stepResults.Clear();   //2026-11-25 변경: 새 제품 시작 → 종합 판정 초기화
+            UpdateOverallResult();
             TackTimeText.Text = "00:00.00";
+        }
+
+        //2026-11-25 추가: 종합 판정 라벨. 모든 스텝이 끝나야 OK/NG를 표시하고, 진행 중에는 '검사 중 n/전체'를 표시한다.
+        //  (중간 스텝에서 NG가 나와도 마지막 스텝이 끝난 뒤에 NG로 표시)
+        private void UpdateOverallResult()
+        {
+            int total = _inspectionConfiguration?.Sequences == null
+                ? 0
+                : _inspectionConfiguration.Sequences.Select(sequence => sequence.TriggerStep).Distinct().Count();
+            int done = _stepResults.Count;
+
+            if (done == 0)
+            {
+                ResultText.Text = string.Empty;
+                ResultText.Foreground = Brushes.Black;
+                ResultText.FontSize = 40;
+                ResultText.ClearValue(TextBlock.BackgroundProperty);
+                return;
+            }
+
+            if (done < total)
+            {
+                ResultText.Text = $"검사 중 {done}/{total}";
+                ResultText.FontSize = 18;
+                ResultText.Foreground = Brushes.White;
+                ResultText.Background = new System.Windows.Media.SolidColorBrush(
+                    System.Windows.Media.Color.FromRgb(0x44, 0x44, 0x44));
+                return;
+            }
+
+            bool passed = _stepResults.Values.All(value => value);
+            ResultText.Text = passed ? "OK" : "NG";
+            ResultText.FontSize = 40;
+            ResultText.Foreground = Brushes.Black;
+            ResultText.Background = passed ? Brushes.LimeGreen : Brushes.Red;
+        }
+
+        /// <summary>
+        /// TriggerStep이 stepNo 이상인 시퀀스의 Display/상태 표시를 초기화한다.
+        /// 중간 step 재검사 시 이전 결과가 남지 않도록 하기 위한 용도.
+        /// </summary>
+        private void ClearInspectionViewFromStep(int stepNo, bool isRetake)
+        {
+            List<SequenceConfig> sequences = _inspectionConfiguration.Sequences
+                .Where(sequence => sequence.TriggerStep >= stepNo)
+                .ToList();
+
+            foreach (int displayIndex in sequences
+                .Select(sequence => sequence.DisplayIndex)
+                .Distinct())
+            {
+                // DisplayIndex는 1부터 시작하고 ClearAllDisplays(int)는 0부터 시작한다.
+                ClearAllDisplays(displayIndex - 1);
+            }
+
+            foreach (SequenceConfig sequence in sequences)
+            {
+                if (sequence.Index >= 1 && sequence.Index <= _seqStatusItems.Count)
+                {
+                    _seqStatusItems[sequence.Index - 1].Reset();
+                }
+            }
+
+            //2026-11-25 변경: 종합 판정 - 다시 검사하는 스텝 이후의 결과를 지우고 다시 계산한다 (재검사가 아니어도 같은 동작)
+            foreach (int clearedStep in _stepResults.Keys.Where(key => key >= stepNo).ToList())
+            {
+                _stepResults.Remove(clearedStep);
+            }
+
+            UpdateOverallResult();
+        }
+
+        private void ClearAllDisplays()
+        {
+            for (int displayIndex = 0; displayIndex < _displayControls.Count; displayIndex++)
+            {
+                ClearAllDisplays(displayIndex);
+            }
+        }
+
+        private void ClearAllDisplays(int displayIndex)
+        {
+            if (displayIndex < 0 || displayIndex >= _displayControls.Count)
+                return;
+
+            FrameworkElement control = _displayControls[displayIndex];
+
+            if(control is ZoomPanDisplay zoomPanDisplay)
+            {
+                zoomPanDisplay.Source = null;
+            }
+
+            if(control is WindowsFormsHost host && host.Child is CogRecordDisplay recordDisplay)
+            {
+                //recordDisplay.Image = null;
+                recordDisplay.Record =  null;
+            }
         }
 
         private bool IsLastInspectionStep(int stepNo)
@@ -1551,6 +2139,7 @@ namespace FAVIS
         protected override void OnClosed(EventArgs e)
         {
             _tickManager?.Stop();
+            CloseAutoIdleWindow();   //2026-11-28 추가
 
             if (_timer != null)
             {
@@ -1617,12 +2206,67 @@ namespace FAVIS
 
             _plc.Dispose();
             _grabber?.Dispose();
-            _lightController?.Dispose();
+            (_lightController as IDisposable)?.Dispose();
             _systemUsageMonitor.Dispose();
             _tickManager?.Dispose();
             _displayImage?.Dispose();
             _displayImage = null;
             base.OnClosed(e);
+        }
+    }
+
+    //2026-11-28 추가: AUTO 대기 알림 시간(분). Setup 화면에서 바꾸면 Config\auto_idle_minutes.txt 에 보관해 재실행해도 유지된다.
+    //  기본 10분, 0이면 알림을 쓰지 않는다.
+    public static class AutoIdleSetting
+    {
+        public const int DefaultMinutes = 10;
+        public const int MaxMinutes = 1440;
+        private static int _minutes = Load();
+
+        public static int Minutes
+        {
+            get { return _minutes; }
+            set
+            {
+                _minutes = Math.Max(0, Math.Min(MaxMinutes, value));
+                Save(_minutes);
+            }
+        }
+
+        private static string SettingPath
+        {
+            get { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Config", "auto_idle_minutes.txt"); }
+        }
+
+        private static int Load()
+        {
+            try
+            {
+                int value;
+                if (File.Exists(SettingPath) && int.TryParse(File.ReadAllText(SettingPath).Trim(), out value))
+                {
+                    return Math.Max(0, Math.Min(MaxMinutes, value));
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("[AutoIdle] 설정을 읽지 못했습니다: " + ex.Message);
+            }
+
+            return DefaultMinutes;
+        }
+
+        private static void Save(int minutes)
+        {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(SettingPath));
+                File.WriteAllText(SettingPath, minutes.ToString());
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("[AutoIdle] 설정을 저장하지 못했습니다: " + ex.Message);
+            }
         }
     }
 }

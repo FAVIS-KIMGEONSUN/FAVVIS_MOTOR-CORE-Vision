@@ -72,6 +72,13 @@
                         <Button x:Name="RunSequenceButton" Content="Step All" Width="100" Height="28"
                                 Background="#4488FF" Foreground="White"
                                 FontWeight="Bold" Click="RunSequenceButton_Click"/>
+                        <!-- 2026-11-30 추가: 시뮬레이션 모드 오류 주입 (시뮬레이션에서만 보임) -->
+                        <Button x:Name="SimGrabFaultButton" Content="다음 촬영 실패" Width="110" Height="28" Margin="12,0,0,0"
+                                Background="#AA3333" Foreground="White" FontWeight="Bold"
+                                Visibility="Collapsed" Click="SimGrabFaultButton_Click"/>
+                        <Button x:Name="SimInspectionFaultButton" Content="다음 검사 오류" Width="110" Height="28" Margin="6,0,0,0"
+                                Background="#AA3333" Foreground="White" FontWeight="Bold"
+                                Visibility="Collapsed" Click="SimInspectionFaultButton_Click"/>
                         <TextBlock x:Name="OutputStatusText" Margin="12,5,0,0"
                                    Foreground="#AAAAAA" TextWrapping="Wrap"/>
                     </StackPanel>
@@ -177,6 +184,32 @@
                                    Foreground="#AAAAAA" Text="조명 출력: OFF"/>
                     </StackPanel>
                 </Grid>
+            </TabItem>
+            <!-- 2026-11-30 추가: 시뮬레이션 모드 전환 -->
+            <TabItem x:Name="SimulationTab" Header="Simulation">
+                <StackPanel Margin="12">
+                    <TextBlock Text="Simulation Mode" FontSize="16" FontWeight="Bold" Margin="0,0,0,12"/>
+                    <TextBlock x:Name="SimModeText" FontSize="15" FontWeight="Bold" Margin="0,0,0,12" TextWrapping="Wrap"/>
+                    <TextBlock Foreground="#AAAAAA" TextWrapping="Wrap" Margin="0,0,0,12"
+                               Text="저장된 검사 이미지 폴더(제품 폴더 또는 날짜 폴더)를 촬영 대신 쓰고, PLC 트리거는 이 창(PLC 탭)에서 줍니다. 실제 PLC/카메라/조명에는 접속하지 않습니다. 모드를 바꾸면 프로그램이 다시 시작됩니다."/>
+                    <TextBlock Text="이미지 폴더" Margin="0,0,0,4"/>
+                    <Grid Margin="0,0,0,6">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBox x:Name="SimFolderTextBox" Height="28" IsReadOnly="True" VerticalContentAlignment="Center"/>
+                        <Button x:Name="SimBrowseButton" Grid.Column="1" Content="폴더 선택" Width="100" Height="28" Margin="8,0,0,0"
+                                Background="#555555" Foreground="White" FontWeight="Bold" Click="SimBrowseButton_Click"/>
+                    </Grid>
+                    <TextBlock x:Name="SimFolderInfoText" Foreground="#AAAAAA" TextWrapping="Wrap" Margin="0,0,0,16"/>
+                    <StackPanel Orientation="Horizontal">
+                        <Button x:Name="SimStartButton" Content="시뮬레이션 모드로 재시작" Width="200" Height="36"
+                                Background="#DD6622" Foreground="White" FontWeight="Bold" Click="SimStartButton_Click"/>
+                        <Button x:Name="SimStopButton" Content="일반 모드로 재시작" Width="200" Height="36" Margin="8,0,0,0"
+                                Background="#4488FF" Foreground="White" FontWeight="Bold" Click="SimStopButton_Click"/>
+                    </StackPanel>
+                </StackPanel>
             </TabItem>
         </TabControl>
     </Grid>

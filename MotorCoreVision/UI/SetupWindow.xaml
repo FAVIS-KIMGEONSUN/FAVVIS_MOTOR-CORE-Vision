@@ -43,13 +43,96 @@
             <ColumnDefinition Width="400"/>
         </Grid.ColumnDefinitions>
 
-        <Border Grid.Column="0" Margin="0,0,10,0"
-                Background="#0A0A0A" BorderBrush="#444444" BorderThickness="1">
-            <Grid>
-                <local:ZoomPanDisplay x:Name="ImageDisplay"/>
-                <wfi:WindowsFormsHost x:Name="RecordDisplayHost" Visibility="Collapsed"/>
+        <Grid Grid.Column="0" Margin="0,0,10,0">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="*"/>
+                <RowDefinition Height="200"/>
+            </Grid.RowDefinitions>
+
+            <Border Grid.Row="0"
+                    Background="#0A0A0A" BorderBrush="#444444" BorderThickness="1">
+                <Grid>
+                    <local:ZoomPanDisplay x:Name="ImageDisplay"/>
+                    <wfi:WindowsFormsHost x:Name="RecordDisplayHost" Visibility="Collapsed"/>
+                </Grid>
+            </Border>
+
+            <!-- 시뮬레이션: 이미지 목록을 불러와 하나씩 넘기며 검사 -->
+            <Grid Grid.Row="1" Margin="0,8,0,0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/>
+                </Grid.RowDefinitions>
+
+                <DockPanel Grid.Row="0" Grid.ColumnSpan="2" Margin="2,0,0,4" LastChildFill="True">
+                    <TextBlock Text="시뮬레이션 이미지" FontWeight="Bold" VerticalAlignment="Center"/>
+                    <TextBlock x:Name="SimulationSummaryText" Margin="12,0,0,0"
+                               VerticalAlignment="Center" Foreground="#BBBBBB"
+                               Text="목록 없음"/>
+                </DockPanel>
+
+                <ListBox x:Name="SimulationListBox" Grid.Row="1" Grid.Column="0"
+                         SelectionChanged="SimulationListBox_SelectionChanged"
+                         Background="#0A0A0A" Foreground="White"
+                         BorderBrush="#444444">
+                    <ListBox.ItemTemplate>
+                        <DataTemplate>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="44"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock x:Name="ResultText" Text="{Binding Result}"
+                                           FontWeight="Bold" Foreground="#888888"/>
+                                <TextBlock Grid.Column="1" Text="{Binding DisplayName}"/>
+                            </Grid>
+                            <DataTemplate.Triggers>
+                                <DataTrigger Binding="{Binding Result}" Value="OK">
+                                    <Setter TargetName="ResultText" Property="TextBlock.Foreground" Value="#32CD32"/>
+                                </DataTrigger>
+                                <DataTrigger Binding="{Binding Result}" Value="NG">
+                                    <Setter TargetName="ResultText" Property="TextBlock.Foreground" Value="#F44336"/>
+                                </DataTrigger>
+                                <DataTrigger Binding="{Binding Result}" Value="오류">
+                                    <Setter TargetName="ResultText" Property="TextBlock.Foreground" Value="#FFA000"/>
+                                </DataTrigger>
+                            </DataTemplate.Triggers>
+                        </DataTemplate>
+                    </ListBox.ItemTemplate>
+                </ListBox>
+
+                <StackPanel Grid.Row="1" Grid.Column="1" Margin="8,0,0,0" Width="200">
+                    <StackPanel Orientation="Horizontal" Margin="0,0,0,4">
+                        <TextBlock Text="파일 필터" VerticalAlignment="Center" Width="60"/>
+                        <TextBox x:Name="SimulationFilterTextBox" Text="*" Width="136"
+                                 ToolTip="예: *Hik* (UV 이미지만), * (전체)"/>
+                    </StackPanel>
+                    <CheckBox x:Name="SimulationIncludeSubfoldersCheckBox" Content="하위 폴더 포함"
+                              IsChecked="True" Foreground="White" Margin="0,0,0,4"/>
+                    <!-- 2026-11-24 추가: SIDE 표면 검사 시뮬레이션 (RG2 파일을 고르면 같은 폴더의 IN2를 함께 불러옴) -->
+                    <!-- 2026-11-24 변경: 체크박스는 숨기고 SIDE 시퀀스를 고르면 자동으로 켜진다 -->
+                    <CheckBox x:Name="SimulationSurfacePairCheckBox" Content="SIDE 표면 검사 (RG2+IN2 쌍)"
+                              IsChecked="False" Foreground="White" Margin="0,0,0,4" Visibility="Collapsed"
+                              ToolTip="목록에는 _RG2 파일만 보이고, 검사할 때 같은 이름의 _IN2 파일을 함께 불러옵니다."/>
+                    <Button Content="목록 불러오기" Height="28" Margin="0,0,0,4"
+                            Click="SimulationLoadListButton_Click"/>
+                    <StackPanel Orientation="Horizontal" Margin="0,0,0,4">
+                        <Button x:Name="SimulationPrevButton" Content="◀ 이전" Width="98" Height="28"
+                                Margin="0,0,4,0" Click="SimulationPrevButton_Click"/>
+                        <Button x:Name="SimulationNextButton" Content="다음 ▶" Width="98" Height="28"
+                                Click="SimulationNextButton_Click"/>
+                    </StackPanel>
+                    <CheckBox x:Name="SimulationAutoInspectCheckBox" Content="이미지 선택 시 자동 검사"
+                              IsChecked="True" Foreground="White" Margin="0,0,0,4"/>
+                    <Button x:Name="SimulationRunAllButton" Content="처음부터 연속 검사" Height="28"
+                            Click="SimulationRunAllButton_Click"/>
+                </StackPanel>
             </Grid>
-        </Border>
+        </Grid>
 
         <Grid Grid.Column="1">
             <Grid.RowDefinitions>
@@ -64,10 +147,11 @@
             <WrapPanel Grid.Row="0" Margin="0,0,0,8">
                 <Button x:Name="CaptureButton" Content="촬영" Width="64" Height="36" Margin="2"
                         Click="CaptureButton_Click"/>
-                <Button x:Name="InspectionButton" Content="전체검사" Width="78" Height="36" Margin="2"
+                <!-- 2026-11-24 변경: [전체검사]/[검사]를 [검사] 하나로 합침 (선택 Process 검사 버튼은 숨김) -->
+                <Button x:Name="InspectionButton" Content="검사" Width="78" Height="36" Margin="2"
                         Click="InspectionButton_Click"/>
                 <Button x:Name="RunSelectedButton" Content="검사" Width="60" Height="36" Margin="2"
-                        Click="RunSelectedButton_Click"/>
+                        Click="RunSelectedButton_Click" Visibility="Collapsed"/>
                 <Button Content="이미지 불러오기" Width="120" Height="36" Margin="2"
                         Click="LoadImagesButton_Click"/>
                 <Button Content="이미지 저장" Width="90" Height="36" Margin="2"
@@ -78,6 +162,15 @@
                         Click="OpenExplorerButton_Click"/>
                 <Button Content="종료" Width="60" Height="36" Margin="2"
                         Click="ExitButton_Click"/>
+                <!-- 2026-11-28 추가: AUTO 대기 알림 시간(분). AUTO 상태에서 이 시간 동안 트리거가 없으면 알림 창 (0 = 끔) -->
+                <StackPanel Orientation="Horizontal" Margin="6,2,2,2" VerticalAlignment="Center"
+                            ToolTip="AUTO 상태에서 이 시간(분) 동안 검사 요청(PLC 트리거)이 없으면 알림 창을 띄웁니다. 검사는 막지 않으며 다음 트리거가 오면 창이 닫힙니다. 0이면 끔. 입력 후 Enter 또는 다른 곳을 누르면 저장됩니다.">
+                    <TextBlock Text="AUTO 대기 알림" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                    <TextBox x:Name="AutoIdleMinutesTextBox" Width="44" Height="26" VerticalContentAlignment="Center"
+                             HorizontalContentAlignment="Right"
+                             LostFocus="AutoIdleMinutesTextBox_Apply" KeyDown="AutoIdleMinutesTextBox_KeyDown"/>
+                    <TextBlock Text="분 (0=끔)" VerticalAlignment="Center" Margin="4,0,0,0"/>
+                </StackPanel>
             </WrapPanel>
 
             <Grid Grid.Row="1" Margin="0,0,0,8">
@@ -93,7 +186,7 @@
                          BorderBrush="#444444"/>
             </Grid>
 
-            <Grid Grid.Row="2" Margin="0,0,0,8">
+            <Grid x:Name="MaskPanel" Grid.Row="2" Margin="0,0,0,8">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto"/>
                     <RowDefinition Height="*"/>
@@ -107,7 +200,7 @@
                          BorderBrush="#444444"/>
             </Grid>
 
-            <Grid Grid.Row="3" Margin="0,0,0,8">
+            <Grid x:Name="GlobalPanel" Grid.Row="3" Margin="0,0,0,8">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto"/>
                     <RowDefinition Height="*"/>
@@ -121,7 +214,7 @@
                          BorderBrush="#444444"/>
             </Grid>
 
-            <Grid Grid.Row="4" Margin="0,0,0,8">
+            <Grid x:Name="LocalPanel" Grid.Row="4" Margin="0,0,0,8">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto"/>
                     <RowDefinition Height="*"/>
@@ -134,6 +227,48 @@
                          Background="#0A0A0A" Foreground="White"
                          BorderBrush="#444444"/>
             </Grid>
+
+            <!-- 2026-11-24 추가: SIDE 시퀀스는 디딤 JSON(Mask/Global/Local)을 쓰지 않으므로 사용 안내를 대신 보여준다 -->
+            <Border x:Name="SurfaceInfoPanel" Grid.Row="2" Grid.RowSpan="3" Margin="0,0,0,8"
+                    Background="#0A0A0A" BorderBrush="#444444" BorderThickness="1"
+                    Padding="10" Visibility="Collapsed">
+                <StackPanel>
+                    <!-- 2026-11-28 변경: 내경 검사도 이 패널을 쓴다 (문구는 코드에서 바꿈) -->
+                    <TextBlock x:Name="SurfaceTitleText" Text="SIDE 표면 검사 (SurfaceInspect)" FontWeight="Bold"
+                               Foreground="#4FC3F7" Margin="0,0,0,8"/>
+                    <TextBlock x:Name="SurfaceIntroText" TextWrapping="Wrap" Foreground="#DDDDDD" LineHeight="20"
+                               Text="SIDE는 외부 표면 검사 프로그램으로 판정합니다. Mask/Global/Local(JSON)은 사용하지 않습니다."/>
+
+                    <!-- 2026-11-28 추가: 내경 검사 상면/하면 (내경 시퀀스일 때만 보임) -->
+                    <StackPanel x:Name="InternalSurfacePanel" Orientation="Horizontal" Margin="0,10,0,0" Visibility="Collapsed"
+                                ToolTip="내경 검사 면 구분입니다. 자동 = 시퀀스 이름에 TOP이면 상면, BOTTOM이면 하면 (둘 다 없으면 내경 검사 프로그램 ini의 GarnishSurface). 다음 검사부터 적용되며 재실행해도 유지됩니다.">
+                        <TextBlock Text="검사 면" FontWeight="Bold" VerticalAlignment="Center" Margin="0,0,12,0"/>
+                        <RadioButton x:Name="InternalSurfaceDefaultRadio" Content="자동 (TOP/BOTTOM)" GroupName="InternalSurface"
+                                     Foreground="White" VerticalAlignment="Center" Margin="0,0,16,0"
+                                     Checked="InternalSurfaceRadio_Checked"/>
+                        <RadioButton x:Name="InternalSurfaceTopRadio" Content="상면" GroupName="InternalSurface"
+                                     Foreground="White" VerticalAlignment="Center" Margin="0,0,16,0"
+                                     Checked="InternalSurfaceRadio_Checked"/>
+                        <RadioButton x:Name="InternalSurfaceBottomRadio" Content="하면" GroupName="InternalSurface"
+                                     Foreground="White" VerticalAlignment="Center"
+                                     Checked="InternalSurfaceRadio_Checked"/>
+                    </StackPanel>
+
+                    <!-- 2026-11-28 삭제: 입력 영상 형식(BMP/PNG) 라디오 버튼 - 입력 BMP, 결과 JPG로 고정 -->
+                    <TextBlock Text="수동 검사 방법" FontWeight="Bold" Margin="0,12,0,4"/>
+                    <TextBlock x:Name="SurfaceHelpText" TextWrapping="Wrap" Foreground="#DDDDDD" LineHeight="20"/>
+                    <TextBlock x:Name="SurfaceNamingText" TextWrapping="Wrap" Foreground="#999999" Margin="0,12,0,0" LineHeight="18"/>
+
+                    <!-- 2026-11-24 추가: 표면 검사 설정 화면(SurfaceInspect GUI) 열기 -->
+                    <TextBlock Text="검사 설정 변경" FontWeight="Bold" Margin="0,16,0,4"/>
+                    <Button x:Name="SurfaceSettingsButton" Content="표면 검사 설정 열기" Height="32"
+                            HorizontalAlignment="Left" Width="180" Margin="0,0,0,6"
+                            Click="SurfaceSettingsButton_Click"/>
+                    <TextBlock x:Name="SurfaceSettingsHelpText" TextWrapping="Wrap" Foreground="#DDDDDD" LineHeight="20"/>
+                    <TextBlock x:Name="SurfaceWorkFolderText" TextWrapping="Wrap" Foreground="#999999"
+                               Margin="0,6,0,0" LineHeight="18"/>
+                </StackPanel>
+            </Border>
 
             <Grid Grid.Row="5">
                 <Grid.RowDefinitions>

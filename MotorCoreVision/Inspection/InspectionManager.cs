@@ -12,6 +12,7 @@ using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Media.Media3D;
 
@@ -60,6 +61,12 @@ namespace FAVIS
         public IReadOnlyList<ImageCollection> LocalDisplay => _localDisplay.AsReadOnly();
         public string SequenceName => _sequenceName;
 
+        //2026-11-24 추가: VisionPro(vpp)가 아닌 시퀀스(SIDE)는 표면 검사로 판정한다
+        public bool IsSurfaceInspection => !_isVisionPro;
+
+        //2026-11-28 추가: 내경 PC(#65B)의 시퀀스는 외부 표면 검사 대신 내경 검사(InternalSurfaceInspect)로 판정한다
+        public bool IsInternalSurfaceInspection => !_isVisionPro && InternalSurfaceInspectService.IsInternalSequenceName(_sequenceName);
+
         public ImageCollection InputImage
         {
             get => _inputImage;
@@ -100,7 +107,7 @@ namespace FAVIS
                         return true;
                     }
 
-                    UpdateProcess();
+                    //2026-11-24 변경: SIDE는 디딤 JSON을 읽지 않음
                     return true;
                 });
                 _isProcessConfigurationValid = true;
@@ -169,7 +176,7 @@ namespace FAVIS
                 }
                 else
                 {
-                    UpdateProcess();
+                    //2026-11-24 변경: SIDE는 디딤 JSON을 읽지 않음
                 }
 
                 _isProcessConfigurationValid = true;
@@ -326,7 +333,16 @@ namespace FAVIS
                 {
                     if (_isVisionPro)
                         return RunSelectedToolBlock();
-                    return RunSelectedCore(group, processIndex);
+
+                    //2026-11-24 변경: SIDE는 디딤 Process 대신 표면 검사 결과(합성 이미지)를 돌려준다
+                    //2026-11-28 변경: 내경 시퀀스는 내경 검사
+                    bool isInternal = IsInternalSurfaceInspection;
+                    InspectionRunResult surface = isInternal ? RunInternalSurfaceInspect() : RunSurfaceInspect();
+                    return new SelectedProcessInspectionResult(
+                        ProcessPathGroup.Global,
+                        0,
+                        isInternal ? "InternalSurfaceInspect" : "SurfaceInspect",
+                        surface.DisplayImages ?? new List<ImageFormat>().AsReadOnly());
                 });
             }
             finally
@@ -337,6 +353,13 @@ namespace FAVIS
 
         private SelectedProcessInspectionResult RunSelectedToolBlock()
         {
+            //2026-11-23 추가: 세팅 창에서 저장한 UV 설정이 있으면 VPP 대신 프로그램 툴로 검사
+            UvInspectionResult uvResult = TryRunUvTools();
+            if (uvResult != null)
+            {
+                return new SelectedProcessInspectionResult(uvResult.Record);
+            }
+
             RunToolBlock();
 
             ICogRecord record = null;
@@ -353,6 +376,25 @@ namespace FAVIS
             return new SelectedProcessInspectionResult(record);
         }
 
+        //2026-11-23 추가: 프로그램 내장 UV 툴 검사. 설정이 없거나 '프로그램 툴로 검사'가 꺼져 있으면 null (기존 VPP로 검사)
+        private UvInspectionResult TryRunUvTools()
+        {
+            int display = UvVisionHeader.GetActiveDisplay(_sequenceName);
+            if (display < 0)
+            {
+                return null;
+            }
+
+            if (_inputImage == null || _inputImage.Count == 0)
+            {
+                throw new InvalidOperationException("UV 검사 입력 이미지가 비어 있습니다.");
+            }
+
+            UvInspectionResult result = ClsUvInspection.Excute(display, _inputImage.ToCognexImage());
+            Debug.WriteLine($"[UV:{_sequenceName}] {result.Message}, Defects={result.DefectCount}, {result.ElapsedMs}ms");
+            return result;
+        }
+
         private bool RunToolBlock()
         {
             UpdateToolBlock();
@@ -366,17 +408,17 @@ namespace FAVIS
 
             bool isPass = _toolBlock.RunStatus.Result == CogToolResultConstants.Accept;
 
-            try
-            {
-                ArrayList defects = _toolBlock.Outputs["Defects"].Value as ArrayList;
-                isPass &= defects != null && defects.Count <= 0;
-            }
-            catch (Exception)
-            {
-                isPass = false;
-                throw;
-            }
-            
+            // Defects 출력은 ArrayList가 아니라 CogGraphicCollection일 수 있으므로
+            // ICollection으로 읽는다. (as ArrayList는 null이 되어 항상 NG가 된다.)
+            object defectsValue = _toolBlock.Outputs["Defects"].Value;
+            System.Collections.ICollection defects = defectsValue as System.Collections.ICollection;
+            Debug.WriteLine(
+                $"[ToolBlock:{_sequenceName}] RunStatus={_toolBlock.RunStatus.Result}, " +
+                $"Message={_toolBlock.RunStatus.Message}, " +
+                $"DefectsType={defectsValue?.GetType().Name ?? "null"}, " +
+                $"DefectsCount={(defects != null ? defects.Count.ToString() : "n/a")}");
+
+            isPass &= defects != null && defects.Count <= 0;
 
             return isPass;
         }
@@ -439,6 +481,13 @@ namespace FAVIS
         {
             if (_isVisionPro)
             {
+                //2026-11-23 추가: 프로그램 내장 UV 툴 우선
+                UvInspectionResult uvResult = TryRunUvTools();
+                if (uvResult != null)
+                {
+                    return new InspectionRunResult(uvResult.Record, uvResult.IsPassed);
+                }
+
                 bool passed = RunToolBlock();
                 ICogRecord record = null;
                 var mainRecrod = _toolBlock?.CreateLastRunRecord();
@@ -449,69 +498,9 @@ namespace FAVIS
                 return new InspectionRunResult(record, passed);
             }
 
-            RunMaskCore();
-            if (_holeProcess != null)
-            {
-                RunHoleCore();
-            }
-
-            RunGlobalCore();
-            RunLocalCore();
-
-            ImageCollection finalMaskResult = GetFinalMaskResult();
-            List<ImageFormat> maskImages = new List<ImageFormat>(finalMaskResult);
-            var processPairs = new List<InspectionProcessPairResult>();
-            var finalImages = new List<ImageFormat>();
-            var displayImages = new List<ImageFormat>();
-
-            if (_globalProcess.Count == 0)
-            {
-                finalImages.AddRange(maskImages);
-            }
-
-            int rejectCount = 0;
-
-            for (int processIndex = 0; processIndex < _globalProcess.Count; processIndex++)
-            {
-                ImageCollection localResult = _localResult[processIndex];
-                List<ImageFormat> localImages = new List<ImageFormat>(localResult);
-
-                foreach (var imageFormat in localResult)
-                {
-                    if (imageFormat != null && imageFormat.reult.ROI.Count > 0)
-                    {
-                        rejectCount += imageFormat.reult.ROI.Count;
-                    }
-                }
-
-                processPairs.Add(new InspectionProcessPairResult(
-                    processIndex,
-                    _pathResolver.Local[processIndex].Path,
-                    localImages.AsReadOnly()));
-                finalImages.AddRange(localImages);
-
-                foreach (int imageIndex in localResult.Indexes)
-                {
-                    string imageName;
-                    if (localResult.TryGetImageName(imageIndex, out imageName) &&
-                        imageName.IndexOf("DISPLAY", StringComparison.OrdinalIgnoreCase) >= 0)
-                    {
-                        ImageFormat image;
-                        if (localResult.TryGetImage(imageIndex, out image))
-                        {
-                            displayImages.Add(image);
-                        }
-                    }
-                }
-            }
-
-            bool isPassed = rejectCount <= 0;
-            return new InspectionRunResult(
-                maskImages.AsReadOnly(),
-                processPairs.AsReadOnly(),
-                finalImages.AsReadOnly(),
-                displayImages.AsReadOnly(),
-                isPassed);
+            //2026-11-24 변경: 디딤 경로 대신 표면 검사 사용
+            //2026-11-28 변경: 내경 시퀀스는 내경 검사(InternalSurfaceInspect)
+            return IsInternalSurfaceInspection ? RunInternalSurfaceInspect() : RunSurfaceInspect();
         }
 
         private SelectedProcessInspectionResult RunSelectedCore(
@@ -912,6 +901,428 @@ namespace FAVIS
                     parameterName,
                     index,
                     "선택한 Process 인덱스가 설정 범위를 벗어났습니다.");
+            }
+        }
+
+        //2026-11-24 추가: SIDE 검사는 디딤 JSON 대신 외부 표면 검사(SurfaceInspect)를 사용한다.
+        //  작업 파일은 고정 이름으로 덮어쓰므로 장시간 가동해도 디스크가 늘지 않는다.
+        //  결과 이미지는 원본 전체 크기 밝기 영상에 결함 표시 부분만 덮어써서 메인 화면과 저장 파일에 쓴다.
+        private const int SurfaceInspectTimeoutMs = 20000;
+        private static readonly object SurfaceWorkLock = new object();
+
+        /// <summary>표면 검사 결과 이미지를 저장할 폴더 (null이면 저장 안 함). InspectionService가 제품번호·스텝 기준으로 지정한다.</summary>
+        public string SurfaceSaveDirectory { get; set; }
+
+        /// <summary>결과 이미지 저장 방식 (촬영 이미지 저장 설정과 동일)</summary>
+        public ImageSaveMode SurfaceSaveMode { get; set; } = ImageSaveMode.All;
+
+        private InspectionRunResult RunSurfaceInspect()
+        {
+            if (_inputImage == null || _inputImage.Count == 0)
+            {
+                throw new InvalidOperationException("표면 검사 입력 이미지가 비어 있습니다.");
+            }
+
+            int rgIndex = -1;
+            int inIndex = -1;
+            foreach (int index in _inputImage.Indexes)
+            {
+                string name;
+                if (!_inputImage.TryGetImageName(index, out name) || string.IsNullOrEmpty(name))
+                {
+                    continue;
+                }
+
+                if (name.IndexOf("RG2", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    rgIndex = index;
+                }
+                else if (name.IndexOf("IN2", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    inIndex = index;
+                }
+            }
+
+            if (rgIndex < 0 || inIndex < 0)
+            {
+                throw new InvalidOperationException("표면 검사에는 RG2(밝기)와 IN2(깊이) 영상이 모두 필요합니다.");
+            }
+
+            string workDir = Path.Combine(Path.GetDirectoryName(SurfaceInspectService.ExePath) ?? string.Empty, "Work");
+            Directory.CreateDirectory(workDir);
+            //2026-11-28 변경: 입력 영상은 BMP 고정 (무손실, 저장 가장 빠름). 서버는 파일 내용으로 읽고, 파일명 토큰(_RG2/_IN2)은 그대로 유지한다.
+            string inputExt = SurfaceInspectService.InputExtension;
+            string intensityPath = Path.Combine(workDir, "intensity_RG2" + inputExt);
+            string depthPath = Path.Combine(workDir, "depth_IN2" + inputExt);
+            string resultPng = Path.Combine(workDir, "result.png");
+            string resultCsv = Path.Combine(workDir, "result.csv");
+
+            lock (SurfaceWorkLock)
+            {
+                //2026-11-25 추가: 구간별 시간 측정 (저장 / 서버 검사 / 합성·저장)
+                Stopwatch swSurface = Stopwatch.StartNew();
+                SaveSurfaceImage(_inputImage, rgIndex, intensityPath);
+                SaveSurfaceImage(_inputImage, inIndex, depthPath);
+                long saveInputMs = swSurface.ElapsedMilliseconds;
+                swSurface.Restart();
+
+                //2026-11-24 수정: Task.Run은 Task<T>를 그대로 반환하므로 Unwrap 불필요 (빌드 오류 CS1929)
+                Task<SurfaceInspect.Client.InspectResult> task =
+                    Task.Run(() => SurfaceInspectService.InspectAsync(intensityPath, depthPath, resultPng, resultCsv));
+                if (!task.Wait(SurfaceInspectTimeoutMs))
+                {
+                    throw new TimeoutException("표면 검사 응답 시간 초과 (" + SurfaceInspectTimeoutMs + " ms)");
+                }
+
+                SurfaceInspect.Client.InspectResult result = task.Result;
+                long inspectMs = swSurface.ElapsedMilliseconds;
+                swSurface.Restart();
+                Debug.WriteLine($"[SurfaceInspect:{_sequenceName}] Judge={result.Judge}, Message={result.Message}");
+
+                if (result.Judge == SurfaceInspect.Client.InspectJudge.OK ||
+                    result.Judge == SurfaceInspect.Client.InspectJudge.NG)
+                {
+                    bool passed = result.Judge == SurfaceInspect.Client.InspectJudge.OK;
+
+                    //2026-11-24 추가: 결과 이미지를 원본 전체 크기에 합성 → 메인 화면 표시 + 스텝 폴더 저장
+                    using (Mat composite = BuildSurfaceComposite(_inputImage, rgIndex, resultPng))
+                    {
+                        if (composite == null)
+                        {
+                            Debug.WriteLine($"[SurfaceInspect:{_sequenceName}] 결과 이미지 합성 실패: {resultPng}");
+                            return new InspectionRunResult(null, null, null, null, passed);
+                        }
+
+                        SaveSurfaceResult(composite, passed);   //2026-11-28 변경: RG2_result.jpg 로 저장
+                        InspectionRunResult surfaceRun = new InspectionRunResult(null, null, null, LoadSurfaceDisplay(composite), passed);
+                        Debug.WriteLine($"[SurfaceInspect:{_sequenceName}] 시간(ms) 입력저장={saveInputMs}, 서버검사={inspectMs}, 합성/저장={swSurface.ElapsedMilliseconds}");
+                        //2026-11-25 추가: 검증용 - 마지막 검사 시간을 파일 1줄로 덮어쓴다 (확인 후 삭제 가능)
+                        try
+                        {
+                            File.WriteAllText(Path.Combine(workDir, "last_timing.txt"),
+                                $"{DateTime.Now:HH:mm:ss.fff} {_sequenceName} 입력={inputExt} 입력저장={saveInputMs}ms 서버검사={inspectMs}ms 합성/저장={swSurface.ElapsedMilliseconds}ms" + Environment.NewLine);
+                        }
+                        catch { }
+                        return surfaceRun;
+                    }
+                }
+
+                throw new InvalidOperationException("표면 검사 오류: " + result.Message);
+            }
+        }
+
+        //2026-11-28 추가: 내경 검사 (InternalSurfaceInspect). REF(밝기) + RGN(깊이) 한 쌍을 서버에 보내고 결과 영상을 표시/저장한다.
+        //  입력 영상: 이름에 REF가 들어간 첫 영상(예: 1_REF, 8_REF 중 1_REF) + 이름에 RGN이 들어간 영상(예: 9_RGN)
+        //  작업 파일은 고정 이름으로 덮어쓰므로 디스크가 늘지 않는다 (표면 검사와 같은 방식).
+        private static readonly object InternalWorkLock = new object();
+
+        private InspectionRunResult RunInternalSurfaceInspect()
+        {
+            if (_inputImage == null || _inputImage.Count == 0)
+            {
+                throw new InvalidOperationException("내경 검사 입력 이미지가 비어 있습니다.");
+            }
+
+            int refIndex = -1;
+            int rgnIndex = -1;
+            foreach (int index in _inputImage.Indexes.OrderBy(i => i))
+            {
+                string name;
+                if (!_inputImage.TryGetImageName(index, out name) || string.IsNullOrEmpty(name))
+                {
+                    continue;
+                }
+
+                if (refIndex < 0 && name.IndexOf("REF", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    refIndex = index;
+                }
+                else if (rgnIndex < 0 && name.IndexOf("RGN", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    rgnIndex = index;
+                }
+            }
+
+            if (refIndex < 0 || rgnIndex < 0)
+            {
+                throw new InvalidOperationException("내경 검사에는 REF(밝기)와 RGN(깊이) 영상이 모두 필요합니다.");
+            }
+
+            string workDir = Path.Combine(Path.GetDirectoryName(InternalSurfaceInspectService.ExePath) ?? string.Empty, "Work");
+            Directory.CreateDirectory(workDir);
+            // 입력 영상은 BMP 고정 (표면 검사와 같음). 결과 영상은 안내서와 같이 JPG로 요청한다.
+            string inputExt = SurfaceInspectService.InputExtension;
+            string refPath = Path.Combine(workDir, "input_REF" + inputExt);
+            string rgnPath = Path.Combine(workDir, "input_RGN" + inputExt);
+            string resultImage = Path.Combine(workDir, "result.jpg");
+            string resultCsv = Path.Combine(workDir, "result.csv");
+
+            lock (InternalWorkLock)
+            {
+                Stopwatch sw = Stopwatch.StartNew();
+                // 이전 결과가 남아 있으면 이번 결과로 착각할 수 있으므로 먼저 지운다
+                foreach (string old in Directory.EnumerateFiles(workDir, "result*"))
+                {
+                    try { File.Delete(old); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+                }
+
+                SaveSurfaceImage(_inputImage, refIndex, refPath);
+                SaveSurfaceImage(_inputImage, rgnIndex, rgnPath);
+                long saveInputMs = sw.ElapsedMilliseconds;
+                sw.Restart();
+
+                Task<InternalSurfaceInspect.Client.InspectResult> task =
+                    Task.Run(() => InternalSurfaceInspectService.InspectAsync(refPath, rgnPath, resultImage, resultCsv, _sequenceName));
+                if (!task.Wait(SurfaceInspectTimeoutMs))
+                {
+                    throw new TimeoutException("내경 검사 응답 시간 초과 (" + SurfaceInspectTimeoutMs + " ms)");
+                }
+
+                InternalSurfaceInspect.Client.InspectResult result = task.Result;
+                long inspectMs = sw.ElapsedMilliseconds;
+                sw.Restart();
+                Debug.WriteLine($"[InternalSurfaceInspect:{_sequenceName}] 면={InternalSurfaceInspectService.ResolveSurface(_sequenceName)}, Judge={result.Judge}, Message={result.Message}, 입력저장={saveInputMs}ms, 서버검사={inspectMs}ms");
+
+                if (result.Judge != InternalSurfaceInspect.Client.InspectJudge.OK &&
+                    result.Judge != InternalSurfaceInspect.Client.InspectJudge.NG)
+                {
+                    throw new InvalidOperationException("내경 검사 오류: " + result.Message);
+                }
+
+                bool passed = result.Judge == InternalSurfaceInspect.Client.InspectJudge.OK;
+                if (string.IsNullOrEmpty(result.ResultImageRef))
+                {
+                    Debug.WriteLine($"[InternalSurfaceInspect:{_sequenceName}] 결과 영상이 없습니다: {resultImage}");
+                    return new InspectionRunResult(null, null, null, null, passed);
+                }
+
+                using (Mat overlay = Cv2.ImRead(result.ResultImageRef, ImreadModes.Color))
+                {
+                    if (overlay.Empty())
+                    {
+                        Debug.WriteLine($"[InternalSurfaceInspect:{_sequenceName}] 결과 영상을 읽지 못했습니다: {result.ResultImageRef}");
+                        return new InspectionRunResult(null, null, null, null, passed);
+                    }
+
+                    //2026-11-28 변경: 서버가 만든 JPG를 다시 압축하지 않고 그대로 복사해서 저장 (REF_result.jpg / RGN_result.jpg)
+                    SaveInternalResultFile(result.ResultImageRef, "REF_result", passed);
+                    SaveInternalResultFile(result.ResultImageRgn, "RGN_result", passed);
+                    InspectionRunResult run = new InspectionRunResult(null, null, null, LoadSurfaceDisplay(overlay), passed);
+                    Debug.WriteLine($"[InternalSurfaceInspect:{_sequenceName}] 표시/저장={sw.ElapsedMilliseconds}ms");
+                    return run;
+                }
+            }
+        }
+
+        //2026-11-28 추가: 내경 결과 영상(REF / RGN)을 스텝 폴더에 복사 (고정 이름 + 서버 파일 확장자(jpg), 재검사하면 덮어씀)
+        private void SaveInternalResultFile(string source, string baseName, bool passed)
+        {
+            if (string.IsNullOrEmpty(source) || !File.Exists(source) ||
+                string.IsNullOrWhiteSpace(SurfaceSaveDirectory) || !ShouldSaveSurfaceResult(passed))
+            {
+                return;
+            }
+
+            try
+            {
+                Directory.CreateDirectory(SurfaceSaveDirectory);
+                File.Copy(source, Path.Combine(SurfaceSaveDirectory, baseName + Path.GetExtension(source)), true);
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("[InternalSurfaceInspect] " + baseName + " 저장 오류: " + ex.Message);
+            }
+        }
+
+        //2026-11-24 추가: 표면 검사 결과(crop 영역 또는 전체 영역)를 원본 전체 크기 밝기 영상 위에 덮어쓴다.
+        private static Mat BuildSurfaceComposite(ImageCollection images, int rgIndex, string resultPng)
+        {
+            ImageFormat intensity;
+            if (!File.Exists(resultPng) || !images.TryGetImage(rgIndex, out intensity) || intensity == null)
+            {
+                return null;
+            }
+
+            Mat composite = new Mat();
+            using (Mat source = intensity.ToMat())
+            {
+                if (source.Empty())
+                {
+                    composite.Dispose();
+                    return null;
+                }
+
+                if (source.Channels() == 1)
+                {
+                    Cv2.CvtColor(source, composite, ColorConversionCodes.GRAY2BGR);
+                }
+                else
+                {
+                    source.CopyTo(composite);
+                }
+            }
+
+            using (Mat result = Cv2.ImRead(resultPng, ImreadModes.Color))
+            {
+                if (result.Empty())
+                {
+                    composite.Dispose();
+                    return null;
+                }
+
+                OpenCvSharp.Rect crop = ReadSurfaceCrop(composite.Width, composite.Height);
+                if (result.Width == composite.Width && result.Height == composite.Height)
+                {
+                    result.CopyTo(composite);
+                }
+                else if (result.Width == crop.Width && result.Height == crop.Height)
+                {
+                    using (Mat target = new Mat(composite, crop))
+                    {
+                        result.CopyTo(target);
+                    }
+                }
+                else
+                {
+                    Debug.WriteLine($"[SurfaceInspect] 결과 크기({result.Width}x{result.Height})가 원본/Crop 크기와 맞지 않습니다.");
+                    composite.Dispose();
+                    return null;
+                }
+            }
+
+            return composite;
+        }
+
+        //2026-11-24 추가: 표면 검사 설정(SurfaceInspect_v3.ini)의 Crop 영역을 읽는다. 설정이 없거나 꺼져 있으면 전체 영역.
+        private static OpenCvSharp.Rect ReadSurfaceCrop(int fullWidth, int fullHeight)
+        {
+            var whole = new OpenCvSharp.Rect(0, 0, fullWidth, fullHeight);
+            string iniPath = Path.Combine(Path.GetDirectoryName(SurfaceInspectService.ExePath) ?? string.Empty, "SurfaceInspect_v3.ini");
+            if (!File.Exists(iniPath))
+            {
+                return whole;
+            }
+
+            var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string line in File.ReadAllLines(iniPath))
+            {
+                int eq = line.IndexOf('=');
+                if (eq > 0)
+                {
+                    values[line.Substring(0, eq).Trim()] = line.Substring(eq + 1).Trim();
+                }
+            }
+
+            string enabled;
+            if (!values.TryGetValue("Crop.Enabled", out enabled) ||
+                !string.Equals(enabled, "True", StringComparison.OrdinalIgnoreCase))
+            {
+                return whole;
+            }
+
+            int x, y, w, h;
+            if (!TryReadIni(values, "Crop.X", out x) || !TryReadIni(values, "Crop.Y", out y) ||
+                !TryReadIni(values, "Crop.Width", out w) || !TryReadIni(values, "Crop.Height", out h))
+            {
+                return whole;
+            }
+
+            if (x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > fullWidth || y + h > fullHeight)
+            {
+                return whole;
+            }
+
+            return new OpenCvSharp.Rect(x, y, w, h);
+        }
+
+        private static bool TryReadIni(Dictionary<string, string> values, string key, out int value)
+        {
+            value = 0;
+            string text;
+            return values.TryGetValue(key, out text) && int.TryParse(text, out value);
+        }
+
+        //2026-11-24 추가: 결과 이미지를 스텝 폴더에 저장. 파일 이름은 고정(RG2_result.png)이라 재검사하면 덮어쓴다 (폴더 용량이 늘지 않음).
+        //2026-11-28 변경: 결과 이미지는 JPG(품질 95)로 저장한다. 파일 이름을 받는다 (표면 검사 RG2_result.jpg)
+        private void SaveSurfaceResult(Mat composite, bool passed, string fileName = "RG2_result.jpg")
+        {
+            if (string.IsNullOrWhiteSpace(SurfaceSaveDirectory) || !ShouldSaveSurfaceResult(passed))
+            {
+                return;
+            }
+
+            try
+            {
+                Directory.CreateDirectory(SurfaceSaveDirectory);
+                string path = Path.Combine(
+                    SurfaceSaveDirectory,
+                    fileName);
+                if (!Cv2.ImWrite(path, composite, new ImageEncodingParam(ImwriteFlags.JpegQuality, SurfaceInspectService.ResultJpegQuality)))
+                {
+                    Debug.WriteLine("[SurfaceInspect] 결과 이미지 저장 실패: " + path);
+                }
+            }
+            catch (Exception ex)
+            {
+                // 저장 실패가 검사 결과를 막지 않도록 로그만 남긴다
+                Debug.WriteLine("[SurfaceInspect] 결과 이미지 저장 오류: " + ex.Message);
+            }
+        }
+
+        private bool ShouldSaveSurfaceResult(bool passed)
+        {
+            switch (SurfaceSaveMode)
+            {
+                case ImageSaveMode.All:
+                    return true;
+                case ImageSaveMode.OkOnly:
+                    return passed;
+                case ImageSaveMode.NgOnly:
+                    return !passed;
+                default:
+                    return false;
+            }
+        }
+
+        //2026-11-25 변경: 디스플레이에는 결과 합성 이미지 한 장만 넘긴다 (촬영 이미지 썸네일은 표시하지 않음)
+        //  한 장이면 화면 아래 썸네일 줄이 숨겨져서 결과 이미지가 더 크게 보인다. (복사본이라 원본은 바로 해제해도 됨)
+        private static IReadOnlyList<ImageFormat> LoadSurfaceDisplay(Mat composite)
+        {
+            if (composite == null || composite.Empty())
+            {
+                return null;
+            }
+
+            using (var collection = new ImageCollection())
+            {
+                //2026-11-24 수정: ImageCollection 인덱스는 1 이상이어야 함 (0이면 ArgumentOutOfRangeException)
+                collection.Add(1, composite, "SURFACE_RESULT");
+                ImageFormat image;
+                if (!collection.TryGetImage(1, out image) || image == null)
+                {
+                    return null;
+                }
+
+                var result = new ImageFormat(image, true);
+                result.ResultName = "SURFACE_RESULT";
+                return new List<ImageFormat> { result }.AsReadOnly();
+            }
+        }
+
+        private static void SaveSurfaceImage(ImageCollection images, int index, string path)
+        {
+            ImageFormat image;
+            if (!images.TryGetImage(index, out image) || image == null || image.array == null || image.array.Length == 0)
+            {
+                throw new InvalidOperationException("표면 검사 영상이 비어 있습니다: " + path);
+            }
+
+            using (Mat mat = image.ToMat())
+            {
+                if (!Cv2.ImWrite(path, mat))
+                {
+                    throw new IOException("표면 검사 영상 저장에 실패했습니다: " + path);
+                }
             }
         }
 

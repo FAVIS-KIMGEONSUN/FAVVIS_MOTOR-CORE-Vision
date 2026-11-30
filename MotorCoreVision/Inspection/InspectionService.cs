@@ -309,13 +309,17 @@ namespace FAVIS
                             "SequenceWorkTotal",
                             sequenceWorkTimer);
 
+                        //2026-11-24 변경: SIDE(표면 검사)는 촬영 직후/검사 중에 촬영 이미지를 화면에 보내지 않는다.
+                        //  검사가 끝나면 [결과 합성 이미지 + 촬영 이미지 썸네일]을 한 번에 보여주므로
+                        //  중간에 촬영 이미지가 떴다가 바뀌는 깜빡임이 없다.
+                        bool showCapturedImages = !IsSurfaceSequence(sequence);
                         Report(
                             progress,
                             InspectionStage.Capturing,
                             sequence.Index,
                             sequence,
                             "촬영 완료",
-                            images.Clone(),
+                            showCapturedImages ? images.Clone() : null,
                             elapsed: sequenceTimer.Elapsed);
 
                         Report(
@@ -324,7 +328,7 @@ namespace FAVIS
                             sequence.Index,
                             sequence,
                             "검사 중입니다.",
-                            images.Clone(),
+                            showCapturedImages ? images.Clone() : null,
                             elapsed: sequenceTimer.Elapsed);
 
                         bool? inspectionPassed = null;
@@ -338,6 +342,8 @@ namespace FAVIS
                                 inspectionPassed = RunInspection(
                                     sequence,
                                     images,
+                                    serialNo,
+                                    stepNo,
                                     out inspectionDisplayImages,
                                     out displayRecord);
                                 break;
@@ -426,13 +432,55 @@ namespace FAVIS
             }
         }
 
+        //2026-11-24 추가: 검사를 실제로 하는(Force가 아닌) SIDE 시퀀스인지
+        private bool IsSurfaceSequence(SequenceConfig sequence)
+        {
+            if (sequence.OutputType == SequenceOutputType.ForceOk ||
+                sequence.OutputType == SequenceOutputType.ForceNg)
+            {
+                return false;
+            }
+
+            try
+            {
+                return App.GetInspectionManager(_sequences, sequence).IsSurfaceInspection;
+            }
+            catch (InvalidOperationException)
+            {
+                return false;
+            }
+        }
+
         private bool RunInspection(
             SequenceConfig sequence,
             ImageCollection images,
+            string serialNo,
+            int stepNo,
             out ImageCollection displayImages,
             out ICogRecord record)
         {
             InspectionManager manager = App.GetInspectionManager(_sequences, sequence);
+            //2026-11-24 추가: 표면 검사 결과 이미지를 촬영 이미지와 같은 폴더(저장경로\yyyy\MM\dd\제품번호\스텝)에 저장
+            manager.SurfaceSaveMode = _imageSaveMode;
+            manager.SurfaceSaveDirectory = _saveImages && _imageSaveMode != ImageSaveMode.None && !string.IsNullOrWhiteSpace(serialNo)
+                ? Path.Combine(
+                    ResolvePath(_imageSavePath),
+                    DateTime.Now.ToString("yyyy"),
+                    DateTime.Now.ToString("MM"),
+                    DateTime.Now.ToString("dd"),
+                    SanitizePathPart(serialNo),
+                    //2026-11-25 수정: 촬영 이미지(SaveImages)와 같은 폴더(시퀀스 번호)에 저장. 기존에는 스텝 번호를 써서 STEP4~6 결과 이미지가 엉뚱한 폴더로 갔음
+                    sequence.Index.ToString())
+                : null;
+            //2026-11-30 추가: 시뮬레이션 오류 주입 (Test 창 '다음 검사 오류' 버튼)
+            if (SimulationFaults.ConsumeInspectionFault())
+            {
+                string kind = manager.IsInternalSurfaceInspection
+                    ? "내경 검사"
+                    : manager.IsSurfaceInspection ? "표면 검사" : "검사";
+                throw new InvalidOperationException(kind + " 오류: [시뮬레이션] 검사 서버 오류 (오류 주입)");
+            }
+
             App.SetInspectionManagerInputImage(manager, images);
             InspectionRunResult result = manager.Run();
             displayImages = (result.DisplayImages?.Count ?? 0) > 0 

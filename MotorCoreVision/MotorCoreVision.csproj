@@ -44,10 +44,55 @@
       <Isolated>False</Isolated>
       <EmbedInteropTypes>True</EmbedInteropTypes>
     </COMReference>
-    <Reference Include="Cognex.VisionPro, Version=75.1.1.0, Culture=neutral, PublicKeyToken=ef0f902af9dee505, processorArchitecture=AMD64" />
-    <Reference Include="Cognex.VisionPro.Core, Version=75.1.1.0, Culture=neutral, PublicKeyToken=ef0f902af9dee505, processorArchitecture=AMD64" />
-    <Reference Include="Cognex.VisionPro.ToolGroup, Version=75.1.1.0, Culture=neutral, PublicKeyToken=ef0f902af9dee505, processorArchitecture=AMD64" />
-    <Reference Include="Cognex.VisionPro.ToolGroup.Controls, Version=75.1.1.0, Culture=neutral, PublicKeyToken=ef0f902af9dee505, processorArchitecture=AMD64" />
+    <Reference Include="Cognex.VisionPro, Version=53.2.0.0, Culture=neutral, PublicKeyToken=ef0f902af9dee505, processorArchitecture=AMD64">
+      <SpecificVersion>False</SpecificVersion>
+      <HintPath>bin\x64\Debug\Cognex.VisionPro.dll</HintPath>
+    </Reference>
+    <Reference Include="Cognex.VisionPro.Controls, Version=53.2.0.0, Culture=neutral, PublicKeyToken=ef0f902af9dee505, processorArchitecture=AMD64">
+      <SpecificVersion>False</SpecificVersion>
+      <HintPath>bin\x64\Debug\Cognex.VisionPro.Controls.dll</HintPath>
+    </Reference>
+    <Reference Include="Cognex.VisionPro.Core, Version=53.2.0.0, Culture=neutral, PublicKeyToken=ef0f902af9dee505, processorArchitecture=AMD64">
+      <SpecificVersion>False</SpecificVersion>
+      <HintPath>bin\x64\Debug\Cognex.VisionPro.Core.dll</HintPath>
+    </Reference>
+    <Reference Include="Cognex.VisionPro.Display.Controls, Version=53.2.0.0, Culture=neutral, PublicKeyToken=ef0f902af9dee505, processorArchitecture=AMD64">
+      <SpecificVersion>False</SpecificVersion>
+      <HintPath>bin\x64\Debug\Cognex.VisionPro.Display.Controls.dll</HintPath>
+    </Reference>
+    <Reference Include="Cognex.VisionPro.ToolGroup, Version=53.2.0.0, Culture=neutral, PublicKeyToken=ef0f902af9dee505, processorArchitecture=AMD64">
+      <SpecificVersion>False</SpecificVersion>
+      <HintPath>bin\x64\Debug\Cognex.VisionPro.ToolGroup.dll</HintPath>
+    </Reference>
+    <Reference Include="Cognex.VisionPro.ToolGroup.Controls, Version=53.2.0.0, Culture=neutral, PublicKeyToken=ef0f902af9dee505, processorArchitecture=AMD64">
+      <SpecificVersion>False</SpecificVersion>
+      <HintPath>bin\x64\Debug\Cognex.VisionPro.ToolGroup.Controls.dll</HintPath>
+    </Reference>
+    <!-- 2026-11-23 추가: 프로그램 내장 UV 툴 -->
+    <Reference Include="Cognex.VisionPro.ImageProcessing, Version=53.2.0.0, Culture=neutral, PublicKeyToken=ef0f902af9dee505, processorArchitecture=AMD64">
+      <SpecificVersion>False</SpecificVersion>
+      <HintPath>bin\x64\Debug\Cognex.VisionPro.ImageProcessing.dll</HintPath>
+    </Reference>
+    <!-- 2026-11-23 추가: 프로그램 내장 UV 툴 -->
+    <Reference Include="Cognex.VisionPro.PMAlign, Version=53.2.0.0, Culture=neutral, PublicKeyToken=ef0f902af9dee505, processorArchitecture=AMD64">
+      <SpecificVersion>False</SpecificVersion>
+      <HintPath>bin\x64\Debug\Cognex.VisionPro.PMAlign.dll</HintPath>
+    </Reference>
+    <!-- 2026-11-23 추가: 프로그램 내장 UV 툴 -->
+    <Reference Include="Cognex.VisionPro.CalibFix, Version=53.2.0.0, Culture=neutral, PublicKeyToken=ef0f902af9dee505, processorArchitecture=AMD64">
+      <SpecificVersion>False</SpecificVersion>
+      <HintPath>bin\x64\Debug\Cognex.VisionPro.CalibFix.dll</HintPath>
+    </Reference>
+    <!-- 2026-11-23 추가: 프로그램 내장 UV 툴 -->
+    <Reference Include="Cognex.VisionPro.Caliper, Version=53.2.0.0, Culture=neutral, PublicKeyToken=ef0f902af9dee505, processorArchitecture=AMD64">
+      <SpecificVersion>False</SpecificVersion>
+      <HintPath>bin\x64\Debug\Cognex.VisionPro.Caliper.dll</HintPath>
+    </Reference>
+    <!-- 2026-11-23 추가: 프로그램 내장 UV 툴 -->
+    <Reference Include="Cognex.VisionPro.Blob, Version=53.2.0.0, Culture=neutral, PublicKeyToken=ef0f902af9dee505, processorArchitecture=AMD64">
+      <SpecificVersion>False</SpecificVersion>
+      <HintPath>bin\x64\Debug\Cognex.VisionPro.Blob.dll</HintPath>
+    </Reference>
     <Reference Include="System" />
     <Reference Include="System.Core" />
     <Reference Include="System.Xml.Linq" />
@@ -64,14 +109,6 @@
     <Reference Include="WindowsFormsIntegration" />
     <Reference Include="System.Runtime.Serialization" />
     <Reference Include="Microsoft.VisualBasic" />
-    <Reference Include="Cognex.VisionPro.Controls">
-      <HintPath>C:\Program Files\Cognex\VisionPro\ReferencedAssemblies\Cognex.VisionPro.Controls.dll</HintPath>
-      <Private>False</Private>
-    </Reference>
-    <Reference Include="Cognex.VisionPro.Display.Controls">
-      <HintPath>C:\Program Files\Cognex\VisionPro\ReferencedAssemblies\Cognex.VisionPro.Display.Controls.dll</HintPath>
-      <Private>False</Private>
-    </Reference>
     <Reference Include="MvCameraControl.Net">
       <HintPath>C:\Program Files (x86)\MVS\Development\DotNet\win64\net40\MvCameraControl.Net.dll</HintPath>
       <Private>True</Private>
@@ -124,6 +161,10 @@
       <SubType>Designer</SubType>
     </Page>
     <Page Include="UI\ModelManagementWindow.xaml">
+      <Generator>MSBuild:Compile</Generator>
+      <SubType>Designer</SubType>
+    </Page>
+    <Page Include="UI\UvSettingWindow.xaml">
       <Generator>MSBuild:Compile</Generator>
       <SubType>Designer</SubType>
     </Page>
@@ -205,6 +246,23 @@
     <Compile Include="Config\InspectionConfig.cs" />
     <Compile Include="Config\InspectionConfigManager.cs" />
     <Compile Include="Config\ProcessPathResolver.cs" />
+    <!-- 2026-11-23 추가: 프로그램 내장 UV 툴 -->
+    <Compile Include="Inspection\UvVision\UvVisionHeader.cs" />
+    <Compile Include="Inspection\UvVision\ClsUvPreprocess.cs" />
+    <Compile Include="Inspection\UvVision\ClsUvOrigin.cs" />
+    <Compile Include="Inspection\UvVision\ClsUvPattern.cs" />
+    <Compile Include="Inspection\UvVision\ClsUvCircle.cs" />
+    <Compile Include="Inspection\UvVision\ClsUvBlob.cs" />
+    <Compile Include="Inspection\UvVision\ClsUvInspection.cs" />
+    <Compile Include="Inspection\UvVision\UvVppImporter.cs" />
+    <!-- 2026-11-24 추가: 외부 표면 검사 프로그램(SurfaceInspect) 연동 -->
+    <Compile Include="Surfaceinspection\SurfaceInspectClient.cs" />
+    <Compile Include="Surfaceinspection\SurfaceInspectService.cs" />
+    <Compile Include="Surfaceinspection\InternalSurfaceInspectClient.cs" />
+    <Compile Include="Surfaceinspection\InternalSurfaceInspectService.cs" />
+    <Compile Include="UI\UvSettingWindow.xaml.cs">
+      <DependentUpon>UvSettingWindow.xaml</DependentUpon>
+    </Compile>
   </ItemGroup>
   <ItemGroup>
     <Content Include="Config\inspection.json" />

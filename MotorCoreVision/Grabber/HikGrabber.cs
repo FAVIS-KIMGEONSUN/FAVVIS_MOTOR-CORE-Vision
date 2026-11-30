@@ -16,6 +16,13 @@ namespace FAVIS
         private const int GrabTimeoutMilliseconds = 5000;
         private const uint FrameWaitMilliseconds = 100;
 
+        //2026-11-30 추가: 카메라 열기 재시도 (강제로 끊긴 직전 연결이 카메라에 남아 있으면 잠시 동안 '접근 거부'가 난다)
+        private const int OpenRetryCount = 5;
+        private const int OpenRetryIntervalMilliseconds = 1000;
+
+        //2026-11-30 추가: 하트비트 시간(ms). 프로그램이 강제로 끊겨도 이 시간이 지나면 카메라가 이전 연결을 놓아준다.
+        private const long HeartbeatTimeoutMilliseconds = 3000;
+
         private static readonly object SdkSyncRoot = new object();
         private static int _sdkReferenceCount;
 
@@ -62,7 +69,7 @@ namespace FAVIS
 
                 if (_device == null)
                 {
-                    OpenDevice();
+                    OpenDeviceWithRetry();   //2026-11-30 변경: 원래 OpenDevice() 한 번만 시도
                 }
 
                 _sequenceIndex = sequenceIndex;
@@ -97,6 +104,25 @@ namespace FAVIS
             try
             {
                 return GrabFrame(device, sequenceIndex, cancellation.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                //2026-11-30 추가: 취득 실패(케이블 끊김, 카메라 재부팅 등) 시 연결을 버린다.
+                //  원래는 죽은 연결을 계속 써서 프로그램을 다시 켤 때까지 계속 실패했다.
+                //  다음 Configure에서 카메라를 다시 찾아 새로 연다.
+                lock (_syncRoot)
+                {
+                    if (ReferenceEquals(_device, device))
+                    {
+                        CloseDeviceQuietly();
+                    }
+                }
+
+                throw;
             }
             finally
             {
@@ -231,6 +257,86 @@ namespace FAVIS
             }
         }
 
+        //2026-11-30 추가: 카메라 검색/열기를 몇 번 다시 시도한다.
+        //  강제 종료·케이블 분리 직후에는 카메라가 이전 연결을 하트비트 시간 동안 붙잡고 있어 '접근 거부'가 나거나,
+        //  링크가 막 올라와 검색이 안 될 수 있다.
+        private void OpenDeviceWithRetry()
+        {
+            Exception lastException = null;
+            for (int attempt = 1; attempt <= OpenRetryCount; attempt++)
+            {
+                try
+                {
+                    OpenDevice();
+                    if (attempt > 1)
+                    {
+                        Debug.WriteLine($"[HikGrabber] 카메라 열기 성공 ({attempt}회 시도)");
+                    }
+
+                    return;
+                }
+                catch (Exception exception)
+                {
+                    lastException = exception;
+                    Debug.WriteLine($"[HikGrabber] 카메라 열기 실패 ({attempt}/{OpenRetryCount}): {exception.Message}");
+                }
+
+                if (attempt < OpenRetryCount)
+                {
+                    Thread.Sleep(OpenRetryIntervalMilliseconds);
+                }
+            }
+
+            throw new InvalidOperationException(
+                $"Hikvision 카메라({FormatIpAddress(_cameraIpAddress)})를 {OpenRetryCount}회 시도했지만 열지 못했습니다. " +
+                lastException?.Message,
+                lastException);
+        }
+
+        //2026-11-30 추가: 오류 처리 중 연결 정리 (정리 실패는 무시)
+        private void CloseDeviceQuietly()
+        {
+            try
+            {
+                CloseDevice();
+            }
+            catch (Exception exception)
+            {
+                Debug.WriteLine("[HikGrabber] 연결 정리 중 오류(무시): " + exception.Message);
+                _device = null;
+            }
+        }
+
+        //2026-11-30 추가: GigE 연결 안정화 설정 (지원하지 않는 카메라면 건너뜀)
+        private static void ApplyGigESettings(IDevice device)
+        {
+            try
+            {
+                IGigEDevice gigEDevice = device as IGigEDevice;
+                if (gigEDevice != null)
+                {
+                    int packetSize;
+                    if (gigEDevice.GetOptimalPacketSize(out packetSize) == MvError.MV_OK && packetSize > 0)
+                    {
+                        device.Parameters.SetIntValue("GevSCPSPacketSize", packetSize);
+                    }
+                }
+            }
+            catch (Exception exception)
+            {
+                Debug.WriteLine("[HikGrabber] 패킷 크기 설정 건너뜀: " + exception.Message);
+            }
+
+            try
+            {
+                device.Parameters.SetIntValue("GevHeartbeatTimeout", HeartbeatTimeoutMilliseconds);
+            }
+            catch (Exception exception)
+            {
+                Debug.WriteLine("[HikGrabber] 하트비트 설정 건너뜀: " + exception.Message);
+            }
+        }
+
         private void OpenDevice()
         {
             var deviceInfoList = new List<IDeviceInfo>();
@@ -262,8 +368,18 @@ namespace FAVIS
             bool opened = false;
             try
             {
-                EnsureSuccess(device.Open(), "Hikvision 카메라 열기");
+                int openResult = device.Open();
+                if (openResult == MvError.MV_E_ACCESS_DENIED)
+                {
+                    //2026-11-30 추가: 접근 거부 안내
+                    throw new InvalidOperationException(
+                        $"Hikvision 카메라 열기에 실패했습니다(접근 거부, 0x{openResult:X8}). " +
+                        "다른 프로그램(MVS 등)이 카메라를 쓰고 있거나, 강제로 끊긴 이전 연결이 아직 해제되지 않았습니다.");
+                }
+
+                EnsureSuccess(openResult, "Hikvision 카메라 열기");
                 opened = true;
+                ApplyGigESettings(device);   //2026-11-30 추가
                 DefaultParameters(device);
 
                 _device = device;
@@ -490,6 +606,7 @@ namespace FAVIS
                 throw new ObjectDisposedException(nameof(HikGrabber));
             }
         }
+
 
         private static void EnsureSuccess(int result, string operation)
         {

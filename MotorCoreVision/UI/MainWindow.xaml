@@ -300,7 +300,11 @@
             <!-- Result Section -->
             <Border Grid.Row="6" Background="#0A0A0A" Padding="15,12" Margin="0,8,0,8" CornerRadius="3">
                 <StackPanel>
-                    <TextBlock x:Name="ResultText" Text="OK" FontSize="40" Foreground="Black" FontWeight="Bold" TextAlignment="Center"/>
+                    <!-- 2026-11-25 추가: 라벨이 모든 스텝을 합친 결과임을 작업자가 알 수 있도록 제목 표시 -->
+                    <TextBlock x:Name="OverallResultTitle" Text="종합 판정" FontSize="12" Foreground="#AAAAAA"
+                               FontWeight="Bold" TextAlignment="Center" Margin="0,0,0,6"/>
+                    <TextBlock x:Name="ResultText" Text="OK" FontSize="40" Foreground="Black" FontWeight="Bold"
+                               TextAlignment="Center" TextWrapping="Wrap"/>
                 </StackPanel>
             </Border>
 

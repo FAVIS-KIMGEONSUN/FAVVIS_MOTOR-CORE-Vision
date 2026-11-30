@@ -7,3 +7,5 @@ ref/
 packages/
 CapturedImages/
 Logs/
+SimImages/
+SimulationOutput/

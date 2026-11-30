@@ -29,6 +29,14 @@ namespace FAVIS
                 typeof(ZoomPanDisplay),
                 new PropertyMetadata(false, OnShowImageSizeChanged));
 
+        //2026-11-25 추가: 썸네일 줄 표시 여부 (메인 창 디스플레이는 false → 항상 숨김)
+        public static readonly DependencyProperty ShowThumbnailsProperty =
+            DependencyProperty.Register(
+                nameof(ShowThumbnails),
+                typeof(bool),
+                typeof(ZoomPanDisplay),
+                new PropertyMetadata(true, OnShowThumbnailsChanged));
+
         private const double MinZoom = 1.0;
         private const double MaxZoom = 12.0;
         private const double ZoomStep = 1.15;
@@ -49,6 +57,27 @@ namespace FAVIS
         {
             get { return (ImageCollection)GetValue(SourceProperty); }
             set { SetValue(SourceProperty, value); }
+        }
+
+        public bool ShowThumbnails
+        {
+            get { return (bool)GetValue(ShowThumbnailsProperty); }
+            set { SetValue(ShowThumbnailsProperty, value); }
+        }
+
+        private static void OnShowThumbnailsChanged(
+            DependencyObject dependencyObject,
+            DependencyPropertyChangedEventArgs e)
+        {
+            ((ZoomPanDisplay)dependencyObject).UpdateThumbnailVisibility();
+        }
+
+        //2026-11-25 추가: ShowThumbnails가 켜져 있고 이미지가 두 장 이상일 때만 썸네일 줄 표시
+        private void UpdateThumbnailVisibility()
+        {
+            ThumbnailBorder.Visibility = ShowThumbnails && _thumbnails.Count > 1
+                ? Visibility.Visible
+                : Visibility.Collapsed;
         }
 
         public bool ShowImageSize
@@ -85,6 +114,7 @@ namespace FAVIS
             _thumbnails.Clear();
             DisplayImage.Source = null;
             ResetView();
+            UpdateThumbnailVisibility();   //2026-11-25 추가
 
             if (imageCollection == null)
             {
@@ -115,6 +145,9 @@ namespace FAVIS
                     AddThumbnail(label, index, thumbnailImage);
                 }
             }
+
+            //2026-11-25 추가: 이미지가 두 장 이상일 때만 썸네일 줄 표시 (한 장이면 메인 이미지를 크게)
+            UpdateThumbnailVisibility();
 
             if (_thumbnails.Count > 0)
             {

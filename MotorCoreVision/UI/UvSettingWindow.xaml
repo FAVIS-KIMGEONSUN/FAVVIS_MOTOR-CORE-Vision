@@ -1,0 +1,62 @@
+﻿<!-- 2026-11-23 추가: uv.vpp 대신 작업자가 UV 검사 툴을 설정하는 세팅 창 -->
+<Window x:Class="FAVIS.UvSettingWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:wfi="clr-namespace:System.Windows.Forms.Integration;assembly=WindowsFormsIntegration"
+        Title="UV 검사 설정"
+        Width="1600" Height="950"
+        WindowStartupLocation="CenterOwner"
+        WindowState="Maximized">
+    <Grid Margin="6">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="210"/>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="340"/>
+        </Grid.ColumnDefinitions>
+
+        <!-- 상단: 디스플레이 / 영상 전환 / 버튼 -->
+        <DockPanel Grid.ColumnSpan="3" Margin="0,0,0,6" LastChildFill="False">
+            <TextBlock Text="디스플레이" VerticalAlignment="Center" Margin="0,0,6,0"/>
+            <ComboBox x:Name="DisplayComboBox" Width="220" Height="30" SelectionChanged="DisplayComboBox_SelectionChanged"/>
+            <TextBlock Text="영상" VerticalAlignment="Center" Margin="20,0,6,0"/>
+            <StackPanel x:Name="ViewPanel" Orientation="Horizontal" VerticalAlignment="Center"/>
+            <!-- 2026-11-24 추가: 마우스 위치의 영상 좌표 / 밝기 -->
+            <TextBlock x:Name="CoordText" VerticalAlignment="Center" Margin="20,0,0,0" MinWidth="460"
+                       FontFamily="Consolas" FontSize="14" Foreground="#1E5AA8"/>
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                <Button Content="이미지 열기" Width="100" Height="32" Margin="3,0" Click="OpenImageButton_Click"/>
+                <Button Content="VPP에서 가져오기" Width="130" Height="32" Margin="3,0" Click="ImportButton_Click"/>
+                <Button Content="검사 실행" Width="100" Height="32" Margin="3,0" Click="RunButton_Click"/>
+                <Button Content="저장" Width="100" Height="32" Margin="3,0" Click="SaveButton_Click"/>
+                <!-- 2026-11-24 추가: 현재 STEP 설정을 저장하고 다른 모든 UV STEP에 똑같이 적용 -->
+                <Button Content="모든 UV STEP에 적용" Width="150" Height="32" Margin="3,0" Click="ApplyAllButton_Click"/>
+                <Button Content="닫기" Width="100" Height="32" Margin="3,0" Click="CloseButton_Click"/>
+            </StackPanel>
+        </DockPanel>
+
+        <!-- 왼쪽: 툴 목록 (VPP 실행 순서) -->
+        <ListBox x:Name="ToolListBox" Grid.Row="1" Grid.Column="0" Margin="0,0,6,0"
+                 SelectionChanged="ToolListBox_SelectionChanged"/>
+
+        <!-- 가운데: 영상 -->
+        <Border Grid.Row="1" Grid.Column="1" BorderBrush="#888" BorderThickness="1">
+            <wfi:WindowsFormsHost x:Name="DisplayHost"/>
+        </Border>
+
+        <!-- 오른쪽: 파라미터 -->
+        <DockPanel Grid.Row="1" Grid.Column="2" Margin="6,0,0,0">
+            <TextBox x:Name="LogTextBox" DockPanel.Dock="Bottom" Height="200" Margin="0,6,0,0"
+                     IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" FontFamily="Consolas"/>
+            <ScrollViewer VerticalScrollBarVisibility="Auto">
+                <StackPanel x:Name="ParameterPanel" Margin="4"/>
+            </ScrollViewer>
+        </DockPanel>
+
+        <TextBlock x:Name="ResultText" Grid.Row="2" Grid.ColumnSpan="3" Margin="4,6,0,0" FontSize="15" FontWeight="Bold"/>
+    </Grid>
+</Window>
